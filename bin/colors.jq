@@ -1,9 +1,9 @@
-# Maps `matugen image --json hex` output onto an Omarchy colors.toml. Args: $mode ("dark" | "light").
+# Maps `matugen image --json hex` onto an Omarchy colors.toml. Args: $mode ("dark" | "light").
 
 def tone(p; t): .palettes[p][t].color;
 def mod($n): . - $n * (. / $n | floor);
 def clamp($lo; $hi): [[., $lo] | max, $hi] | min;
-def rgb: ltrimstr("#") | [range(0; 6; 2) as $i | .[$i:$i + 2] | explode | map(if . > 96 then . - 87 else . - 48 end) | (.[0] * 16 + .[1]) / 255];
+def rgb: ltrimstr("#") | [range(0; 6; 2) as $i | .[$i:$i + 2] | explode | map(if . >= 97 then . - 87 elif . >= 65 then . - 55 else . - 48 end) | (.[0] * 16 + .[1]) / 255];
 def hsl:
   rgb | (max - min) as $d | ((max + min) / 2) as $l | . as [$r, $g, $b]
   | [(if $d == 0 then 0 elif max == $r then ($g - $b) / $d elif max == $g then ($b - $r) / $d + 2 else ($r - $g) / $d + 4 end * 60 | mod(360)),
@@ -15,8 +15,7 @@ def hex:
 def luminance: rgb | map(if . <= 0.04045 then . / 12.92 else (. + 0.055) / 1.055 | pow(.; 2.4) end) | .[0] * 0.2126 + .[1] * 0.7152 + .[2] * 0.0722;
 def contrast($other): [luminance, ($other | luminance)] | sort | (.[1] + 0.05) / (.[0] + 0.05);
 
-# Walks lightness away from $bg until the color reaches the WCAG ratio, so a muddy wallpaper can't
-# produce unreadable text.
+# Поднимает светность, пока текст не станет читаемым на этом фоне (WCAG).
 def readable($bg; $ratio):
   if contrast($bg) >= $ratio then . else
     hsl as [$h, $s, $l] | (if ($bg | luminance) > 0.18 then -0.02 else 0.02 end) as $step
@@ -24,36 +23,40 @@ def readable($bg; $ratio):
       // (if $step < 0 then "#000000" else "#ffffff" end)
   end;
 
-# Backgrounds keep the wallpaper hue at half its tint; full strength reads as a colored wash.
-def surface(t): tone("neutral_variant"; t) | hsl | .[1] *= 0.5 | hex;
+# Поверхности строятся из оттенка обоев, а не из почти ахроматических
+# нейтральных тонов matugen 4.x: иначе тёмная тема выглядит просто чёрной.
+def tinted($h; $s; $l): [$h, $s, $l] | hex;
 
 . as $m
+| ($m.colors.source_color[$mode].color | hsl) as [$sh, $ss]
+| ($ss * 0.55 | clamp(0.16; 0.42)) as $sf
+| ($sf * 0.35 | clamp(0.05; 0.14)) as $tf
 | (if $mode == "light" then {
-    background: surface("95"),
-    dark_background: surface("90"),
-    darker_background: surface("80"),
-    lighter_background: surface("90"),
-    foreground: tone("neutral"; "10"),
-    light_foreground: tone("neutral"; "25"),
+    background: tinted($sh; $sf * 0.55; 0.93),
+    dark_background: tinted($sh; $sf * 0.55; 0.93),
+    darker_background: tinted($sh; $sf * 0.60; 0.86),
+    lighter_background: tinted($sh; $sf * 0.45; 0.97),
+    foreground: tinted($sh; $tf; 0.12),
+    light_foreground: tinted($sh; $tf; 0.24),
     bright_foreground: "#000000",
-    dark_foreground: tone("neutral_variant"; "50"),
-    selection: tone("primary"; "90"),
-    muted: tone("neutral_variant"; "70")
+    dark_foreground: tinted($sh; $sf * 0.8; 0.45),
+    selection: (tone("primary"; "90") | ascii_downcase),
+    muted: tinted($sh; $sf * 0.7; 0.55)
   } else {
-    background: surface("10"),
-    dark_background: surface("5"),
-    darker_background: "#000000",
-    lighter_background: surface("15"),
-    foreground: tone("neutral"; "90"),
-    light_foreground: tone("neutral"; "95"),
+    background: tinted($sh; $sf; 0.14),
+    dark_background: tinted($sh; $sf; 0.10),
+    darker_background: tinted($sh; $sf; 0.06),
+    lighter_background: tinted($sh; $sf * 0.9; 0.22),
+    foreground: tinted($sh; $tf; 0.92),
+    light_foreground: tinted($sh; $tf; 0.96),
     bright_foreground: "#ffffff",
-    dark_foreground: tone("neutral_variant"; "60"),
-    selection: tone("primary"; "30"),
-    muted: tone("neutral_variant"; "40")
+    dark_foreground: tinted($sh; $sf * 0.7; 0.56),
+    selection: (tone("primary"; "40") | ascii_downcase),
+    muted: tinted($sh; $sf * 0.75; 0.50)
   } end) as $base
 | $base.background as $bg
 
-# After omawall: canonical ANSI hues nudged up to 15° toward the wallpaper, at its saturation.
+# Канонические ANSI-оттенки слегка сдвинуты к оттенку обоев.
 | ($m.colors.source_color[$mode].color | hsl) as [$hue, $sat]
 | ($sat * 0.9 + 0.15 | clamp(0.42; 0.78)) as $sat
 | (if $mode == "dark" then [0.70, 0.77, 1.08] else [0.42, 0.34, 1.12] end) as [$lit, $brightlit, $brightsat]
@@ -65,7 +68,7 @@ def surface(t): tone("neutral_variant"; t) | hsl | .[1] *= 0.5 | hex;
        {key: "bright_\(.key)", value: [$h, ($s * $sat * $brightsat | clamp(0; 1)), ($brightlit * $l | clamp(0.05; 0.95))] | hex | readable($bg; 4.5)}][])
   as $ansi
 
-| {mode: $mode, accent: ($m.colors.primary[$mode].color | readable($bg; 3))}
+| {mode: $mode, accent: ($m.colors.primary[$mode].color | readable($bg; 3) | ascii_downcase)}
   + $base
   + {foreground: ($base.foreground | readable($bg; 7)), dark_foreground: ($base.dark_foreground | readable($bg; 3))}
   + $ansi

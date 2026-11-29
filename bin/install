@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Одноразовая установка/обновление. Service.qml вызывает с --ensure, поэтому
+# полная установка запускается только при первом запуске или после обновления.
+set -euo pipefail
+
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+source "$ROOT/bin/common.sh"
+
+command -v jq >/dev/null || { echo "install: jq is required" >&2; exit 1; }
+VERSION=$(jq -r '.version' "$ROOT/manifest.json")
+
+ensure_state
+
+# Миграции применяются по номеру в имени файла и запоминаются в
+# schema-version. Так новая миграция выполнится даже без смены версии плагина.
+run_migrations() {
+  local schema file number
+  schema=$(state_get schema-version)
+  [[ $schema =~ ^[0-9]+$ ]] || schema=0
+  for file in "$ROOT"/bin/migrations/*.sh; do
+    [[ -f $file ]] || continue
+    number=${file##*/}
+    number=${number%%-*}
+    [[ $number =~ ^[0-9]+$ ]] || continue
+    (( 10#$number > schema )) || continue
+    bash "$file"
+    schema=$((10#$number))
+    printf '%s\n' "$schema" >"$STATE_DIR/schema-version"
+  done
+}
+
+if ! require_deps bash jq matugen flock sha256sum timeout; then
+  log_error "missing dependencies; installation incomplete"
+  echo "install: missing dependencies (bash, jq, matugen, flock, sha256sum, timeout)" >&2
+  exit 1
+fi
+
+# Второй параллельный install просто выходит: первому всё равно принадлежит
+# запись version и uninstall.sh.
+exec 7>"$STATE_DIR/install.lock"
+if ! flock -n 7; then
+  echo "install: another install is already running" >&2
+  exit 0
+fi
+
+run_migrations
+
+if [[ ${1:-} == --ensure ]] && [[ $(state_get install-version) == "$VERSION" ]]; then
+  exit 0
+fi
+
+cp "$ROOT/bin/uninstall" "$STATE_DIR/uninstall.sh"
+chmod +x "$STATE_DIR/uninstall.sh"
+
+# Маркер версии пишется только после успешного sync: если палитру собрать не
+# удалось, следующий запуск повторит установку целиком.
+if "$ROOT/bin/wallpaper-colors" sync; then
+  printf '%s\n' "$VERSION" >"$STATE_DIR/install-version"
+  clear_error
+else
+  log_error "install finished with errors"
+  printf 'installed kich.wallpaper-colors-ru %s (palette pending)\n' "$VERSION"
+  exit 1
+fi
+printf 'installed kich.wallpaper-colors-ru %s\n' "$VERSION"

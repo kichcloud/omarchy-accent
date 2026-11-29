@@ -1,11 +1,12 @@
 {
   "schemaVersion": 1,
-  "id": "adityamiskin.wallpaper-colors",
-  "name": "Wallpaper Colors",
-  "version": "2.0.0",
-  "author": "Aditya Miskin",
+  "id": "kich.wallpaper-colors-ru",
+  "name": "Omarchy Accent",
+  "version": "5.2.0",
+  "keepLoaded": true,
+  "author": "Aditya Miskin, Jean Alvarado, kichcloud (rewrite)",
   "license": "MIT",
-  "description": "Recolors your current Omarchy theme from the wallpaper with matugen: bar, terminals, browser, and light or dark by how bright the image is. Your theme stays active; Theme default in the bar popup puts its own colors back.",
+  "description": "Colors the active Omarchy theme from your wallpaper. Cursor, transparency, OSD and app themes stay under Omarchy's own controls.",
   "kinds": [
     "service",
     "bar-widget"
@@ -15,8 +16,8 @@
     "barWidget": "BarWidget.qml"
   },
   "barWidget": {
-    "displayName": "Wallpaper Colors",
-    "description": "Pick the wallpaper accent, or go back to the theme's own colors.",
+    "displayName": "Omarchy Accent",
+    "description": "Pick an accent or restore theme colors.",
     "category": "Appearance",
     "allowMultiple": false,
     "defaultSection": "right"

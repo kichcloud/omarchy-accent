@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Возвращает машину к состоянию до установки плагина.
+#
+# Две точки входа:
+#   uninstall              — ручное удаление;
+#   uninstall --on-unload  — вызов из Service.qml, когда Omarchy выгружает
+#                            сервис (disable или remove). Молча выходит, если
+#                            плагин всё ещё включён: тот же onDestruction
+#                            срабатывает при выходе из сессии.
+#
+# Скрипт копируется в $STATE_DIR/uninstall.sh и ничего не читает из каталога
+# плагина, поэтому переживает `omarchy plugin remove` (Omarchy 4.5 удаляет
+# каталог, не запуская хуков).
+set -uo pipefail
+
+mode=${1:-}
+case $mode in
+  ""|--on-unload) ;;
+  *)
+    echo "usage: uninstall [--on-unload]" >&2
+    exit 2
+    ;;
+esac
+
+[[ -n ${HOME:-} ]] || { echo "uninstall: HOME is not set" >&2; exit 1; }
+
+STATE=${STATE_DIR:-$HOME/.local/state/omarchy/wallpaper-colors}
+CURRENT=$HOME/.local/state/omarchy/current
+THEMES=$HOME/.config/omarchy/themes
+PLUGIN_ID=kich.wallpaper-colors-ru
+
+on_unload=0
+if [[ $mode == --on-unload ]]; then
+  on_unload=1
+  # Дочерний процесс отвязан от оболочки: не засоряем её журнал.
+  exec >/dev/null 2>&1
+fi
+
+record_error() {
+  [[ -d $STATE ]] || return 0
+  printf '%s %s\n' "$(date -Is)" "$*" >>"$STATE/last-error" 2>/dev/null || true
+}
+
+if [[ ! -d $STATE ]]; then
+  (( on_unload )) || printf 'wallpaper-colors is not installed\n'
+  exit 0
+fi
+
+# Omarchy не умеет хуки удаления: `omarchy plugin remove` выключает плагин,
+# выгружая сервис, и удаляет каталог. Поэтому очистку делает сервис при
+# выгрузке — но только если плагин действительно выключен. При завершении
+# сессии shell тоже уничтожает сервис, и тогда тему трогать нельзя.
+plugin_enabled() {
+  local out
+  command -v omarchy-shell >/dev/null 2>&1 || return 0
+  out=$(timeout 5 omarchy-shell shell listPlugins 2>/dev/null) || return 0
+  [[ -n $out ]] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  jq -e --arg id "$PLUGIN_ID" 'any(.[]?; .id == $id and .enabled == true)' \
+    <<<"$out" >/dev/null 2>&1
+}
+
+if (( on_unload )) && plugin_enabled; then
+  exit 0
+fi
+
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$STATE/lock"
+  if ! flock -w 30 9; then
+    echo "uninstall: state is busy; try again later" >&2
+    record_error "uninstall: state is busy"
+    exit 1
+  fi
+fi
+
+changed=0
+failed=0
+
+restore_theme() {
+  local theme=$1 backup=$2 target tmp
+  case $theme in
+    ""|.|..|*/*)
+      echo "uninstall: invalid theme name '$theme'" >&2
+      return 1
+      ;;
+  esac
+
+  target=$THEMES/$theme/colors.toml
+  if [[ -n $backup ]]; then
+    if [[ ! -f $backup ]]; then
+      echo "uninstall: backup for '$theme' is missing: $backup" >&2
+      return 1
+    fi
+    mkdir -p "$THEMES/$theme" || return 1
+    tmp=$(mktemp "$THEMES/$theme/.colors.XXXXXX") || return 1
+    if cp -f -- "$backup" "$tmp" && mv -f "$tmp" "$target"; then
+      return 0
+    fi
+    rm -f "$tmp"
+    return 1
+  fi
+
+  if [[ -f $target ]]; then
+    rm -f "$target" || return 1
+    rmdir --ignore-fail-on-non-empty "$THEMES/$theme" 2>/dev/null || true
+  fi
+  return 0
+}
+
+if [[ -f $STATE/managed.json ]]; then
+  if ! command -v jq >/dev/null 2>&1; then
+    echo "uninstall: jq is required to restore theme files" >&2
+    record_error "uninstall: jq is required to restore theme files"
+    exit 1
+  fi
+  if ! jq -e . "$STATE/managed.json" >/dev/null 2>&1; then
+    echo "uninstall: managed.json is invalid; state kept in $STATE" >&2
+    record_error "uninstall: managed.json is invalid"
+    exit 1
+  fi
+  while IFS=$'\t' read -r theme backup; do
+    [[ -n $theme ]] || continue
+    if restore_theme "$theme" "$backup"; then
+      changed=1
+    else
+      failed=1
+    fi
+  done < <(jq -r 'to_entries[] | [.key, (.value.backup // "")] | @tsv' \
+    "$STATE/managed.json" 2>/dev/null || true)
+fi
+
+if (( changed )); then
+  theme=$(cat "$CURRENT/theme.name" 2>/dev/null || true)
+  if [[ -n $theme ]]; then
+    OMARCHY_THEME_SKIP_BACKGROUND=1 omarchy theme set "$theme" >/dev/null 2>&1 ||
+      echo "uninstall: could not re-apply the active theme; run 'omarchy theme set $theme'" >&2
+  fi
+fi
+
+if (( failed )); then
+  echo "uninstall: some theme files were not restored; state kept in $STATE" >&2
+  record_error "uninstall: some theme files were not restored"
+  exit 1
+fi
+
+rm -rf "$STATE"
+if (( on_unload )); then
+  printf 'wallpaper-colors cleaned up after unload\n'
+else
+  printf 'wallpaper-colors uninstalled. Now run: omarchy plugin remove %s\n' "$PLUGIN_ID"
+fi

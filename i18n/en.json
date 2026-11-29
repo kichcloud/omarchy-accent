@@ -1,0 +1,17 @@
+{
+  "tooltip": "Wallpaper accent",
+  "accent": "Accent",
+  "default": "Theme default",
+  "wallpaper": "Wallpaper",
+  "color": "Color %1",
+  "mode": "Mode",
+  "mode.auto": "Auto",
+  "mode.dark": "Dark",
+  "mode.light": "Light",
+  "locked": "%1 comes from git — its colors were left untouched.",
+  "loading": "Reading wallpaper…",
+  "applying": "Applying…",
+  "error.colors": "Could not read wallpaper colors. Is matugen installed?",
+  "error.apply": "Could not apply the color",
+  "error.mode": "Could not change the mode"
+}

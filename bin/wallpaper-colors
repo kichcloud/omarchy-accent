@@ -1,166 +1,371 @@
 #!/bin/bash
-# Usage: wallpaper-colors [sync | sources | pick <index> | reset]
+# Палитра из обоев -> оверлей colors.toml текущей темы.
 set -euo pipefail
 
-here=$(dirname "$(readlink -f "$0")")
-current=~/.local/state/omarchy/current
-themes=~/.config/omarchy/themes
-state=~/.local/state/omarchy/wallpaper-colors
+here=$(dirname -- "$(readlink -f "$0")")
+source "$here/common.sh"
+
+state=$STATE_DIR
+cur=$CURRENT_DIR
+themes=$THEMES_DIR
 picks=$state/picks.json
 off=$state/off
-backups=$state/backups
-marker="# Written by the Wallpaper Colors plugin. Choose Theme default in its bar popup to remove it."
-tmp=""
-mkdir -p "$state"
-touch "$off"
-trap '[[ -n $tmp ]] && rm -f "$tmp"' EXIT
+modef=$state/mode
+managed=$state/managed.json
+cache=$state/sources.json
+work=
+tmp=
+matugen_timeout=${MATUGEN_TIMEOUT:-20}
+theme_timeout=${OMARCHY_TIMEOUT:-180}
 
-require_matugen() {
-  command -v matugen >/dev/null && return
-  local marker=${XDG_RUNTIME_DIR:-/tmp}/wallpaper-colors-matugen-missing
-  if [[ ! -e $marker ]]; then
-    touch "$marker"
-    omarchy-notification-send -u critical "Wallpaper Colors needs matugen" "Install matugen from the Arch extra repository"
-  fi
-  echo "matugen is not installed" >&2
-  exit 1
+cleanup() {
+  [[ -n ${work:-} ]] && rm -rf -- "$work"
+  [[ -n ${tmp:-} ]] && rm -f -- "$tmp"
+  return 0
+}
+trap cleanup EXIT
+
+mkdir -p "$state" "$state/backups"
+work=$(mktemp -d "$state/.work.XXXXXX")
+touch "$off"
+[[ -f $picks ]] || printf '{}\n' >"$picks"
+[[ -f $managed ]] || printf '{}\n' >"$managed"
+
+fail() {
+  log_error "$*"
+  printf '%s\n' "$*" >&2
+  return 1
 }
 
-# Sets $theme and $image together; `theme set` swaps the theme dir and the background link under one lock.
+need_tools() {
+  if ! require_deps matugen jq sha256sum timeout; then
+    fail "missing dependencies: matugen, jq, sha256sum or timeout"
+    return 1
+  fi
+}
+
+source_colors() {
+  local out
+  if ! out=$(timeout "$matugen_timeout" matugen image "$image" \
+    --show-source-colors --dry-run --json hex 2>/dev/null); then
+    fail "matugen could not read the wallpaper"
+    return 1
+  fi
+  printf '%s\n' "$out" | grep -E '^#[0-9a-fA-F]{6}$' || true
+}
+
+# Оба значения читаются под блокировкой, общей с omarchy theme set.
 read_current() {
   exec 8>"${XDG_RUNTIME_DIR:-/tmp}/omarchy-theme-set.lock"
-  flock 8
-  theme=$(<"$current/theme.name")
-  image=$(readlink -e "$current/background")
+  if ! flock -w 30 8; then
+    exec 8>&-
+    fail "timed out waiting for omarchy theme set"
+    return 1
+  fi
+  theme=$(cat "$cur/theme.name" 2>/dev/null || true)
+  image=$(readlink -e "$cur/background" 2>/dev/null || true)
   exec 8>&-
 
-  # current/theme holds copies, so key picks by the theme's own file to keep them apart across themes.
-  if [[ $image == "$current/theme/"* ]]; then
+  [[ -n $theme ]] || { fail "no active Omarchy theme"; return 1; }
+  [[ -n $image && -f $image ]] || { fail "no active wallpaper"; return 1; }
+
+  if [[ $image == "$cur/theme/"* ]]; then
     local root
-    for root in "$themes" /usr/share/omarchy/themes; do
-      if [[ -f $root/$theme/${image#"$current/theme/"} ]]; then
-        image=$root/$theme/${image#"$current/theme/"}
-        break
-      fi
+    for root in "$themes" "${OMARCHY_PATH:-/usr/share/omarchy}/themes"; do
+      [[ -f $root/$theme/${image#"$cur/theme/"} ]] && { image=$root/$theme/${image#"$cur/theme/"}; break; }
     done
   fi
 }
 
-# `omarchy theme update` pulls these, so writing into them would conflict with the author's files.
-from_git() {
-  [[ ! -L $themes/$theme && -d $themes/$theme/.git ]]
-}
-
-is_off() {
-  grep -qxF "$theme" "$off"
-}
-
-ours() {
-  [[ -f $1 ]] && [[ $(head -n 1 "$1") == "$marker" ]]
-}
-
-picked_index() {
-  jq -r --arg image "$image" '.[$image] // 0' "$picks" 2>/dev/null || echo 0
-}
-
-# Bright wallpapers get a light palette. 0.6 sits in the gap between Kanagawa's cream paper (0.63)
-# and the darkest stock wallpapers that still read as dark (0.58).
-mode_for() {
-  if (( $(magick "$1[0]" -resize 64x64! -colorspace Gray -format '%[fx:mean > 0.6]' info:) )); then
-    echo light
-  else
-    echo dark
+# Держит state-lock до конца команды: все записи состояния сериализованы.
+lock_and_read() {
+  exec 9>"$state/lock"
+  if ! flock -w 30 9; then
+    fail "timed out waiting for the plugin state lock"
+    return 1
+  fi
+  if ! read_current; then
+    exec 9>&-
+    return 1
   fi
 }
+
+from_git() { [[ ! -L $themes/$theme && -d $themes/$theme/.git ]]; }
+is_off() { grep -qxF "$theme" "$off"; }
+picked() { jq -r --arg i "$image" '.[$i] // 0' "$picks" 2>/dev/null || echo 0; }
+
+is_managed() { jq -e --arg t "$theme" '.[$t] != null' "$managed" >/dev/null 2>&1; }
+backup_for() { jq -r --arg t "$theme" '.[$t].backup // empty' "$managed" 2>/dev/null || true; }
+managed_hash() { jq -r --arg t "$theme" '.[$t].hash // empty' "$managed" 2>/dev/null || true; }
+set_managed() {
+  local backup=$1 hash=$2 prev
+  # Указатель на исходный файл не перезаписываем: новые бэкапы — это лишь
+  # страховки от ручных правок, а reset/uninstall должны вернуть состояние
+  # до первой перекраски.
+  prev=$(backup_for)
+  [[ -n $prev ]] && backup=$prev
+  jq --arg t "$theme" --arg b "$backup" --arg h "$hash" --arg i "$image" \
+    '.[$t] = {backup:$b, hash:$h, image:$i}' "$managed" >"$work/managed.json"
+  mv -f "$work/managed.json" "$managed"
+}
+drop_managed() {
+  jq --arg t "$theme" 'del(.[$t])' "$managed" >"$work/managed.json"
+  mv -f "$work/managed.json" "$managed"
+}
+file_hash() { sha256sum "$1" | cut -d' ' -f1; }
 
 reapply() {
-  OMARCHY_THEME_SKIP_BACKGROUND=1 omarchy theme set "$theme" >/dev/null
+  OMARCHY_THEME_SKIP_BACKGROUND=1 timeout "$theme_timeout" \
+    omarchy theme set "$theme" >/dev/null
 }
 
-sync() {
-  exec 9>"$state/lock"
-  flock 9
-  read_current
-  if is_off || from_git; then return; fi
-  require_matugen
+applied() {
+  local target=$1
+  [[ -f $cur/theme/colors.toml ]] && [[ $(file_hash "$cur/theme/colors.toml") == "$(file_hash "$target")" ]]
+}
 
-  local target=$themes/$theme/colors.toml mode
-  mode=$(mode_for "$image")
+mode_for() {
+  local srcfile=$1 forced
+  if [[ -f $modef ]]; then
+    read -r forced <"$modef" || true
+    case $forced in dark|light) printf '%s\n' "$forced"; return;; esac
+  fi
+  jq -rRs -f "$here/mode.jq" <"$srcfile"
+}
+
+preview_colors() {
+  local srcfile=$1 mode=$2 c out dest=$work/preview
+  # Без конвейера: `return` из while в pipeline попал бы в подоболочку и
+  # ошибка matugen потерялась бы.
+  : >"$dest"
+  while IFS= read -r c; do
+    [[ -n $c ]] || continue
+    if ! out=$(timeout "$matugen_timeout" matugen color hex "$c" \
+      --dry-run --mode "$mode" --json hex 2>/dev/null); then
+      fail "matugen color preview failed"
+      return 1
+    fi
+    jq -r --arg m "$mode" '.colors.primary[$m].color // empty' <<<"$out" >>"$dest" ||
+      { fail "could not parse matugen color preview"; return 1; }
+  done <"$srcfile"
+  jq -Rsc 'split("\n") | map(select(length > 0))' <"$dest"
+}
+
+# Вызывается только под lock_and_read: пишет кэш, который читает панель.
+write_cache() {
+  local srcfile=$1 mode=$2 colors idx count
+  if ! colors=$(preview_colors "$srcfile" "$mode"); then
+    fail "matugen color preview failed"
+    return 1
+  fi
+  count=$(jq 'length' <<<"$colors" 2>/dev/null || echo 0)
+  idx=$(is_off && echo -1 || picked)
+  if (( idx >= count )); then idx=0; fi
+  if ! jq -nc --arg t "$theme" --arg i "$image" --arg m "$mode" --argjson a "$idx" \
+    --argjson c "$colors" '{theme:$t,image:$i,mode:$m,active:$a,colors:$c,locked:false}' \
+    >"$work/sources.json"; then
+    fail "could not write color cache"
+    return 1
+  fi
+  mv -f "$work/sources.json" "$cache"
+  cat "$cache"
+}
+
+sync_locked() {
+  is_off && return 0
+  from_git && return 0
+  need_tools
+
+  local srcfile target mode idx palette backup newhash count prevhash
+  srcfile=$work/src
+  if ! source_colors >"$srcfile"; then
+    return 1
+  fi
+  count=$(grep -c . "$srcfile" || true)
+  if (( count == 0 )); then
+    fail "matugen returned no source colors"
+    return 1
+  fi
+
+  if ! mode=$(mode_for "$srcfile"); then
+    fail "could not determine the theme mode"
+    return 1
+  fi
+  idx=$(picked); (( idx >= 0 && idx < count )) || idx=0
+  if ! palette=$(timeout "$matugen_timeout" matugen image "$image" \
+    --dry-run --mode "$mode" --source-color-index "$idx" --json hex 2>/dev/null |
+    jq -r --arg mode "$mode" -f "$here/colors.jq"); then
+    fail "matugen palette generation failed"
+    return 1
+  fi
+  if [[ -z $palette ]]; then
+    fail "matugen palette generation failed"
+    return 1
+  fi
+
+  target=$themes/$theme/colors.toml
   mkdir -p "$themes/$theme"
-
-  if [[ -f $target ]] && ! ours "$target"; then
-    mkdir -p "$backups"
-    cp "$target" "$backups/$theme.colors.toml"
-  fi
-
-  tmp=$(mktemp "$themes/$theme/.colors.toml.XXXXXX")
-  {
-    echo "$marker"
-    matugen image "$image" --dry-run --mode "$mode" --source-color-index "$(picked_index)" --json hex |
-      jq -r --arg mode "$mode" -f "$here/colors.jq"
-  } >"$tmp"
-
-  # Every theme change briefly freezes input while apps retint, so skip one that changes nothing.
-  if cmp -s "$tmp" "$target"; then
-    rm -f "$tmp"
+  backup=$(backup_for)
+  if is_managed; then
+    prevhash=$(managed_hash)
+    # Пользователь мог изменить сгенерированный файл: не затираем его без бэкапа.
+    if [[ -f $target ]] && { [[ -z $prevhash ]] || [[ $(file_hash "$target") != "$prevhash" ]]; }; then
+      backup=$(mktemp "$state/backups/$theme.XXXXXX.toml")
+      cp -f -- "$target" "$backup" || { fail "could not back up $target"; return 1; }
+    fi
+  elif [[ -f $target ]]; then
+    backup=$(mktemp "$state/backups/$theme.XXXXXX.toml")
+    cp -f -- "$target" "$backup" || { fail "could not back up $target"; return 1; }
   else
-    mv "$tmp" "$target"
-    reapply
+    backup=
   fi
+
+  tmp=$(mktemp "$themes/$theme/.colors.XXXXXX")
+  printf '%s\n' "$palette" >"$tmp"
+  if [[ -f $target ]] && [[ $(file_hash "$tmp") == "$(file_hash "$target")" ]]; then
+    rm -f "$tmp"; tmp=
+    # Палитра та же, но прошлое применение могло не дойти до current/theme.
+    if ! applied "$target"; then
+      if ! reapply; then
+        fail "could not refresh the active theme"
+        return 1
+      fi
+    fi
+  else
+    mv -f "$tmp" "$target"; tmp=
+    newhash=$(file_hash "$target")
+    set_managed "$backup" "$newhash"
+    if ! reapply; then
+      fail "could not refresh the active theme"
+      return 1
+    fi
+  fi
+
+  write_cache "$srcfile" "$mode" >/dev/null
+  clear_error
+}
+
+sync() { lock_and_read && sync_locked; }
+
+# Внутренняя версия: вызывается из pick, когда state-lock уже взят.
+sources_locked() {
+  if from_git; then
+    jq -nc --arg t "$theme" '{theme:$t,locked:true,active:-1,mode:"auto",colors:[]}'
+    return 0
+  fi
+  need_tools
+  if [[ -f $cache ]] && [[ $(jq -r '.image // ""' "$cache" 2>/dev/null || true) == "$image" ]] &&
+     [[ $(jq -r '.theme // ""' "$cache" 2>/dev/null || true) == "$theme" ]]; then
+    cat "$cache"
+    return 0
+  fi
+
+  local srcfile mode count
+  srcfile=$work/src
+  if ! source_colors >"$srcfile"; then
+    return 1
+  fi
+  count=$(grep -c . "$srcfile" || true)
+  if (( count == 0 )); then
+    fail "matugen returned no source colors"
+    return 1
+  fi
+  if ! mode=$(mode_for "$srcfile"); then
+    fail "could not determine the theme mode"
+    return 1
+  fi
+  write_cache "$srcfile" "$mode"
+  clear_error
+}
+
+sources() { lock_and_read && sources_locked; }
+
+pick() {
+  local n=${1:-}
+  [[ $n =~ ^[0-9]+$ ]] || { echo "usage: wallpaper-colors pick <index>" >&2; return 2; }
+  lock_and_read || return 1
+  local max; max=$(jq -r '.colors | length' "$cache" 2>/dev/null || echo 0)
+  # Кэш мог быть удалён (reset) или устареть вместе с обоями. Пересобираем
+  # источники, иначе первый выбор цвета после сброса падает с «available 0».
+  if (( max == 0 )) || [[ $(jq -r '.image // ""' "$cache" 2>/dev/null) != "$image" ]]; then
+    need_tools
+    sources_locked >/dev/null || return 1
+    max=$(jq -r '.colors | length' "$cache" 2>/dev/null || echo 0)
+  fi
+  (( max > 0 && n < max )) || { echo "no color with index $n (available $max)" >&2; return 2; }
+
+  grep -vxF "$theme" "$off" >"$work/off" || true
+  mv -f "$work/off" "$off"
+  if [[ $n == 0 ]]; then
+    jq --arg i "$image" 'del(.[$i])' "$picks" 2>/dev/null >"$work/picks.json" ||
+      printf '{}\n' >"$work/picks.json"
+  else
+    jq --arg i "$image" --argjson n "$n" '.[$i] = $n' "$picks" 2>/dev/null >"$work/picks.json" ||
+      jq -n --arg i "$image" --argjson n "$n" '{($i): $n}' >"$work/picks.json"
+  fi
+  mv -f "$work/picks.json" "$picks"
+  sync_locked
 }
 
 reset() {
-  exec 9>"$state/lock"
-  flock 9
-  read_current
-  is_off || echo "$theme" >>"$off"
-  from_git && return
+  lock_and_read || return 1
 
-  local target=$themes/$theme/colors.toml
-  ours "$target" || return
-  if [[ -f $backups/$theme.colors.toml ]]; then
-    mv "$backups/$theme.colors.toml" "$target"
-  else
-    rm "$target"
-    rmdir --ignore-fail-on-non-empty "$themes/$theme"
+  local managed_theme=0 backup= target=$themes/$theme/colors.toml prevhash safety
+  if is_managed; then
+    managed_theme=1
+    backup=$(backup_for)
+    # Проверяем бэкап до любых изменений: иначе reset оставит тему в off,
+    # не сумев вернуть исходный файл.
+    if [[ -n $backup && ! -f $backup ]]; then
+      fail "backup for '$theme' is missing: $backup"
+      return 1
+    fi
   fi
-  reapply
+
+  grep -vxF "$theme" "$off" >"$work/off" || true
+  printf '%s\n' "$theme" >>"$work/off"
+  mv -f "$work/off" "$off"
+
+  if (( managed_theme )); then
+    prevhash=$(managed_hash)
+    # reset тоже перезаписывает файл: ручную правку сохраняем перед возвратом.
+    if [[ -f $target ]] && [[ $(file_hash "$target") != "$prevhash" ]]; then
+      safety=$(mktemp "$state/backups/$theme.XXXXXX.toml")
+      cp -f -- "$target" "$safety" || { fail "could not back up $target"; return 1; }
+    fi
+    if [[ -n $backup ]]; then
+      mkdir -p "$themes/$theme"
+      tmp=$(mktemp "$themes/$theme/.colors.XXXXXX")
+      if ! cp -f -- "$backup" "$tmp" || ! mv -f "$tmp" "$target"; then
+        fail "could not restore $target"
+        return 1
+      fi
+      tmp=
+    elif [[ -f $target ]]; then
+      rm -f "$target"
+      rmdir --ignore-fail-on-non-empty "$themes/$theme" 2>/dev/null || true
+    fi
+    drop_managed
+    rm -f "$cache"
+    if ! reapply; then
+      fail "could not refresh the active theme"
+      return 1
+    fi
+  fi
+  clear_error
 }
 
-sources() {
-  read_current
-  if from_git; then
-    jq -nc --arg theme "$theme" '{theme: $theme, locked: true, active: -1, colors: []}'
-    return
-  fi
-  require_matugen
-  local mode count i active
-  mode=$(mode_for "$image")
-  active=$(is_off && echo -1 || picked_index)
-  count=$(matugen image "$image" --show-source-colors --dry-run --json hex 2>/dev/null | grep -cE '^#[0-9a-fA-F]{6}$')
-  # Each candidate is shown as the accent it produces, not its raw (often dull) source color.
-  for (( i = 0; i < count; i++ )); do
-    matugen image "$image" --dry-run --mode "$mode" --source-color-index "$i" --json hex | jq -r --arg mode "$mode" '.colors.primary[$mode].color'
-  done | jq -Rsc --arg theme "$theme" --argjson active "$active" \
-    '{theme: $theme, locked: false, active: $active, colors: split("\n") | map(select(length > 0))}'
-}
-
-pick() {
-  read_current
-  tmp=$(mktemp "$state/.off.XXXXXX")
-  grep -vxF "$theme" "$off" >"$tmp" || true
-  mv "$tmp" "$off"
-
-  tmp=$(mktemp "$state/.picks.XXXXXX")
-  if [[ $1 == 0 ]]; then
-    jq --arg image "$image" 'del(.[$image])' "$picks" 2>/dev/null >"$tmp" || echo '{}' >"$tmp"
-  else
-    jq --arg image "$image" --argjson index "$1" '.[$image] = $index' "$picks" 2>/dev/null >"$tmp" ||
-      jq -n --arg image "$image" --argjson index "$1" '{($image): $index}' >"$tmp"
-  fi
-  mv "$tmp" "$picks"
-  tmp=""
-  sync
+setmode() {
+  case ${1:-} in
+    "") [[ -f $modef ]] && cat "$modef" || echo auto ;;
+    auto) rm -f "$modef"; sync ;;
+    dark|light)
+      printf '%s\n' "$1" >"$work/mode"
+      mv -f "$work/mode" "$modef"
+      sync
+      ;;
+    *) echo "usage: wallpaper-colors mode [auto|dark|light]" >&2; exit 2 ;;
+  esac
 }
 
 case ${1:-sync} in
@@ -168,5 +373,6 @@ case ${1:-sync} in
   sources) sources ;;
   pick) pick "${2:?pick needs an index}" ;;
   reset) reset ;;
-  *) echo "Usage: wallpaper-colors [sync | sources | pick <index> | reset]" >&2; exit 1 ;;
+  mode) setmode "${2:-}" ;;
+  *) echo "usage: wallpaper-colors [sync|sources|pick <n>|reset|mode <auto|dark|light>]" >&2; exit 1 ;;
 esac

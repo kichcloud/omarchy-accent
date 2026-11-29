@@ -1,58 +1,144 @@
-# Wallpaper Colors
+# Omarchy Accent
 
-Recolors your current Omarchy theme from the wallpaper. Change the wallpaper and the bar, menus, borders, terminals, browser, and editors follow it. Your theme stays active; only its colors change.
+Палитра текущей темы Omarchy из обоев. Плагин пишет только пользовательский
+оверлей темы и не меняет стоковые файлы Omarchy.
 
-- **Light or dark by image.** Bright wallpapers (mean brightness above 0.6) get a light palette, everything else a dark one.
-- **Calm backgrounds.** Backgrounds keep the wallpaper's hue at half strength, so they read as dark (or light) first and tinted second.
-- **Readable terminals.** ANSI colors start at their usual hues, lean up to 15° toward the wallpaper, and are then pushed to at least 4.5:1 contrast against the background. Text gets 7:1.
-- **Pick the accent.** The palette icon in the bar lists the accents the wallpaper's colors produce. Picking one rebuilds the palette around it and is remembered for that wallpaper.
-- **Theme default.** The same popup puts the theme's own colors back and stops recoloring that theme until you pick a color again.
+## Возможности
 
-## Install
+- **Акцент из обоев.** `matugen` извлекает цвета и генерирует
+  `~/.config/omarchy/themes/<тема>/colors.toml`.
+- **Выбор акцента.** В панели можно выбрать один из цветов обоев или вернуть
+  штатную палитру темы строкой «Тема по умолчанию».
+- **Один выбор на обои.** Выбор запоминается для конкретного файла; после смены
+  обоев палитра пересобирается, а при возврате к прежним обоям восстанавливается
+  прежний акцент.
+- **Режим `Авто`.** Тёмная или светлая палитра определяется по яркости исходных
+  цветов обоев; режим можно зафиксировать вручную.
+- **Локализация.** `en.json` и `ru.json` в `i18n/`, для остальных языков —
+  английский fallback.
 
-Needs [matugen](https://github.com/InioX/matugen), from the Arch `extra` repository.
+Плагин не управляет курсором, прозрачностью, блюром, OSD, Discord, Steam,
+OpenCode или Folio — это остаётся за Omarchy и другими плагинами.
 
-```bash
-omarchy plugin add https://github.com/adityamiskin/omarchy-wallpaper-colors.git --enable
-```
-
-Then add the **Wallpaper Colors** widget to the bar for the accent picker.
-
-## What it changes
-
-| Path | What |
-| --- | --- |
-| `~/.config/omarchy/themes/<theme>/colors.toml` | Omarchy's per-theme color override, for the theme you are using. Its first line says the plugin wrote it. |
-| `~/.local/state/omarchy/wallpaper-colors/` | Accent picks per wallpaper, themes set to Theme default, and backups |
-
-If you already had your own `colors.toml` for that theme, it is backed up first and restored by Theme default. Themes installed from git are left alone, since changing their files would conflict with `omarchy theme update`.
-
-Only `colors.toml` is overridden. Files a theme ships for a specific app, such as `neovim.lua` or `vscode.json`, keep the theme's own colors.
-
-## How it works
-
-The service polls the wallpaper link every 1.5s (Omarchy has no hook for wallpaper changes) and runs `bin/wallpaper-colors sync` when it moves. That writes the theme's `colors.toml` from matugen's palette via `bin/colors.jq` and reapplies the same theme without touching the wallpaper. A sync that would produce identical colors is skipped, since every theme change briefly stalls input while apps retint.
+## Установка
 
 ```bash
-bin/wallpaper-colors sync          # recolor the current theme from the wallpaper
-bin/wallpaper-colors sources       # accents available for the current wallpaper (JSON)
-bin/wallpaper-colors pick <index>  # use that accent for this wallpaper (0 = default)
-bin/wallpaper-colors reset         # Theme default for the current theme
+omarchy plugin add https://github.com/kichcloud/omarchy-wallpaper-colors-ru.git --enable
 ```
 
-## Uninstall
+Требования: `matugen`, `jq`, `flock`, `sha256sum`, `timeout` (coreutils) и
+`bash`. Python и сборочные зависимости не нужны.
 
-Choose **Theme default** on each theme you used it with, then:
+При первом запуске сервис выполняет полную установку, при следующих — только
+проверяет версию и синхронизирует палитру. Обновление с 4.x автоматически
+убирает старый XSETTINGS-демон и собранные темы курсора.
+
+## Использование
+
+Открой виджет **Omarchy Accent** в баре:
+
+- кружки — доступные акценты, первый кружок соответствует цвету обоев;
+- «Тема по умолчанию» — удаляет оверлей и возвращает цвета темы;
+- `Авто` / `Тёмная` / `Светлая` — режим палитры.
+
+Для темы, установленной из git-репозитория, перекраска отключена: плагин не
+пишет в theme-репозитории.
+
+## Как это работает
+
+Omarchy при `omarchy theme set` сначала применяет стоковую тему, затем
+накладывает файлы из `~/.config/omarchy/themes/<slug>/`. Плагин пишет туда
+только `colors.toml`; рабочим источником цветов становится
+`~/.local/state/omarchy/current/theme/`.
+
+Исходный `colors.toml` сохраняется в `~/.local/state/omarchy/wallpaper-colors/backups/`.
+Право собственности и хэш хранятся в `managed.json`, поэтому ручные правки не
+теряются: перед перезаписью плагин делает страховочный бэкап.
+
+Сервис не опрашивает систему по таймеру: два `FileView` следят за
+`current/theme.name` и ссылкой `current/background`. Все изменения состояния
+сериализованы через `flock`, внешние команды ограничены таймаутами.
+
+При выгрузке — `omarchy plugin disable` или `omarchy plugin remove` — сервис
+запускает `~/.local/state/omarchy/wallpaper-colors/uninstall.sh --on-unload`.
+Скрипт лежит вне каталога плагина, поэтому переживает его удаление.
+
+## Удаление
 
 ```bash
-omarchy plugin remove adityamiskin.wallpaper-colors
-rm -rf ~/.local/state/omarchy/wallpaper-colors
+omarchy plugin remove kich.wallpaper-colors-ru
 ```
 
-## Credits
+Этого достаточно. У плагинов Omarchy нет хуков удаления: команда сначала
+выключает плагин и выгружает сервис, затем удаляет каталог. В момент выгрузки
+сервис сам возвращает `colors.toml` из бэкапов, пересобирает активную тему и
+удаляет `~/.local/state/omarchy/wallpaper-colors/`.
 
-The ANSI color approach comes from [omawall](https://github.com/matjam/omawall). The accent popup and the per-theme override approach are modeled on [accent-picker](https://github.com/worstpoetGIT/accent-picker).
+Чистка не срабатывает при выходе из сессии: скрипт спрашивает у
+`omarchy-shell shell listPlugins`, действительно ли плагин выключен, и при
+включённом плагине ничего не трогает.
 
-## License
+`omarchy plugin disable` делает то же самое, но оставляет каталог плагина:
+палитра возвращается к штатной, состояние очищается, а при следующем включении
+плагин ставится заново.
 
-MIT
+Если восстановить хотя бы один `colors.toml` не удалось, состояние сохраняется,
+а причина пишется в `last-error`. Если плагин установлен не из git, а копией
+каталога, штатная команда оставляет `~/.config/omarchy/plugins/.<id>.bak.*` —
+это поведение самого Omarchy; установка по git-URL удаляет каталог целиком.
+
+## Состояние
+
+`~/.local/state/omarchy/wallpaper-colors/`: `mode`, `off`, `picks.json`,
+`sources.json`, `managed.json`, `backups/`, `install-version`, `schema-version`,
+`last-error`.
+
+## Проверки
+
+```bash
+bash tests/test_shell_behavior.sh
+bash tests/test_install_uninstall.sh
+omarchy plugin validate .
+```
+
+Тесты используют временный `HOME` и заглушки внешних команд, живые конфиги не
+трогаются.
+
+## Что нельзя менять
+
+Эти элементы — контракт плагина с Omarchy и состояние пользователя. Если их
+изменить, перекраска, обновление или удаление перестанут работать.
+
+- **`manifest.json`: `id`, `kinds`, `entryPoints`.** `id` —
+  `kich.wallpaper-colors-ru`; `entryPoints.service` — `Service.qml`,
+  `entryPoints.barWidget` — `BarWidget.qml`. По этим именам Omarchy запускает
+  плагин, хранит его настройки и находит виджет.
+- **Расположение и имена точек входа.** `Service.qml`, `BarWidget.qml`,
+  `bin/install`, `bin/wallpaper-colors` и `bin/uninstall` вызываются по этим
+  путям. При переименовании нужно обновить вызовы в QML и `bin/install`.
+- **Формат оверлея темы.** Плагин пишет только
+  `~/.config/omarchy/themes/<slug>/colors.toml` и ожидает, что Omarchy
+  накладывает этот файл поверх стоковой темы. Нельзя переносить файл, писать
+  напрямую в `/usr/share/omarchy/themes` или в `current/theme`: эти изменения
+  будут перезаписаны при следующем `omarchy theme set`.
+- **Пути состояния Omarchy.** Сервис следит за
+  `~/.local/state/omarchy/current/theme.name` и
+  `~/.local/state/omarchy/current/background`. `theme.name` должен содержать
+  slug темы, а `background` — ссылку на существующий файл обоев.
+- **Каталог состояния и скрипт очистки.** `~/.local/state/omarchy/wallpaper-colors/`
+  хранит `managed.json`, бэкапы и копию `uninstall.sh`. Копия должна оставаться
+  самодостаточной и ничего не читать из каталога плагина: `omarchy plugin remove`
+  удаляет каталог, а очистка запускается уже после этого.
+- **Очистка при выгрузке.** `Component.onDestruction` в `Service.qml` вызывает
+  `uninstall.sh --on-unload`, а скрипт проверяет, что плагин действительно
+  выключен. Без проверки выход из сессии сбрасывал бы палитру; без вызова после
+  `omarchy plugin remove` остались бы state и оверлеи.
+- **Маркер git-темы.** Каталог `~/.config/omarchy/themes/<slug>/.git` —
+  сигнал «не перекрашивать». Не удаляйте его, если тема действительно
+  управляется git: иначе плагин начнёт менять файлы репозитория.
+- **CLI `matugen`.** Используются `--show-source-colors`, `matugen image` и
+  `matugen color` с `--dry-run --json hex`. При смене формата вывода или флагов
+  потребуется правка `bin/wallpaper-colors` и `bin/colors.jq`.
+
+Внутренние детали — имена переменных, структура `jq`-скриптов, тексты
+интерфейса и состав state — можно менять, если сохраняются контракты выше.
