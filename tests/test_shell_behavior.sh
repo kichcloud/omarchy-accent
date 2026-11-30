@@ -187,6 +187,10 @@ sources_json=$($BIN/wallpaper-colors sources)
 check 'sources не стирает last-error' test -s "$STATE/last-error"
 check 'sources отдаёт last_error в JSON' jq -e '(.last_error // "") | length > 0' <<<"$sources_json" >/dev/null
 check 'BarWidget показывает persistent error' grep -q 'stateError' "$ROOT/BarWidget.qml"
+check 'manifest id — omarchy-accent' jq -e '.id == "omarchy-accent"' "$ROOT/manifest.json" >/dev/null
+check 'BarWidget moduleName обновлён' grep -q 'moduleName: "omarchy-accent"' "$ROOT/BarWidget.qml"
+check 'BarWidget ipcTarget обновлён' grep -q 'ipcTarget: "omarchy-accent"' "$ROOT/BarWidget.qml"
+check 'state каталог переименован' grep -q 'omarchy/omarchy-accent' "$ROOT/bin/common.sh"
 check 'BarWidget следит за managed.json' grep -q 'stateDir + "/managed.json"' "$ROOT/BarWidget.qml"
 check 'BarWidget следит за last-error' grep -q 'stateDir + "/last-error"' "$ROOT/BarWidget.qml"
 check 'BarWidget следит за Plymouth' grep -q 'plymouthLogo' "$ROOT/BarWidget.qml"

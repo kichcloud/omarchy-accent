@@ -7,7 +7,7 @@ BIN=$ROOT/bin
 TMP=$(mktemp -d)
 
 HOME_DIR=$TMP/home
-STATE=$HOME_DIR/.local/state/omarchy/wallpaper-colors
+STATE=$HOME_DIR/.local/state/omarchy/omarchy-accent
 CUR=$HOME_DIR/.local/state/omarchy/current
 THEMES=$HOME_DIR/.config/omarchy/themes
 STUBS=$TMP/stubs
@@ -36,10 +36,10 @@ write_omarchy_shell_stub() {
 #!/bin/sh
 [ "${OMARCHY_SHELL_DOWN:-0}" = 1 ] && exit 1
 if [ "$1" = shell ] && [ "$2" = listPlugins ]; then
-  if grep -q 'kich.wallpaper-colors-ru' "$HOME/.config/omarchy/shell.json" 2>/dev/null; then
-    printf '[{"id":"kich.wallpaper-colors-ru","enabled":true}]\n'
+  if grep -q 'omarchy-accent' "$HOME/.config/omarchy/shell.json" 2>/dev/null; then
+    printf '[{"id":"omarchy-accent","enabled":true}]\n'
   else
-    printf '[{"id":"kich.wallpaper-colors-ru","enabled":false}]\n'
+    printf '[{"id":"omarchy-accent","enabled":false}]\n'
   fi
   exit 0
 fi
@@ -83,7 +83,7 @@ setup_home() {
   printf 'accent = "#112233"\nbackground = "#000000"\n' >"$CUR/colors.toml"
   printf '# original theme palette\naccent = "#000000"\n' >"$THEMES/wallpaper-glass/colors.toml"
   printf 'require("default.hypr.omarchy")\n' >"$HOME_DIR/.config/hypr/hyprland.lua"
-  printf '{"bar":{"layout":{"right":[{"id":"kich.wallpaper-colors-ru"}]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
+  printf '{"bar":{"layout":{"right":[{"id":"omarchy-accent"}]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
   printf '[bar]\nfont-size = 12\n' >"$HOME_DIR/.config/omarchy/shell.toml"
 
   write_omarchy_stub

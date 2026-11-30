@@ -10,7 +10,7 @@ ORIGINAL_HYPR=$(file "$HOME_DIR/.config/hypr/hyprland.lua")
 
 "$BIN/install" >/dev/null 2>&1 || { echo "install failed"; exit 1; }
 
-check 'theme-set хук не нужен' test ! -e "$HOME_DIR/.config/omarchy/hooks/theme-set.d/wallpaper-colors"
+check 'theme-set хук не нужен' test ! -e "$HOME_DIR/.config/omarchy/hooks/theme-set.d/omarchy-accent"
 check 'uninstall скопирован в state' test -x "$STATE/uninstall.sh"
 check 'colors.toml сгенерирован' grep -q '^accent' "$THEMES/wallpaper-glass/colors.toml"
 check 'ошибок установки нет' test ! -e "$STATE/last-error"
@@ -23,7 +23,7 @@ check 'нет Discord/Glass-ассетов' test ! -e "$ROOT/assets"
 check 'schema-version записан' eq "$(file "$STATE/schema-version")" 2
 
 "$BIN/install" --ensure >/dev/null 2>&1
-check 'install --ensure не создаёт хук' test ! -e "$HOME_DIR/.config/omarchy/hooks/theme-set.d/wallpaper-colors"
+check 'install --ensure не создаёт хук' test ! -e "$HOME_DIR/.config/omarchy/hooks/theme-set.d/omarchy-accent"
 check 'install --ensure не меняет версию' eq "$(file "$STATE/install-version")" "$(jq -r .version "$ROOT/manifest.json")"
 
 # --- in-place обновление без bump версии обновляет state-копию uninstall ---
@@ -81,7 +81,7 @@ mv "$TMP/managed.json" "$STATE/managed.json"
 
 "$STATE/uninstall.sh" >/dev/null 2>&1
 
-check 'хук не появился после uninstall' test ! -e "$HOME_DIR/.config/omarchy/hooks/theme-set.d/wallpaper-colors"
+check 'хук не появился после uninstall' test ! -e "$HOME_DIR/.config/omarchy/hooks/theme-set.d/omarchy-accent"
 check 'colors.toml восстановлен' grep -q 'original theme palette' "$THEMES/wallpaper-glass/colors.toml"
 check 'shell.json остался прежним' eq "$(file "$HOME_DIR/.config/omarchy/shell.json")" "$ORIGINAL_SHELL_JSON"
 check 'shell.toml остался прежним' eq "$(file "$HOME_DIR/.config/omarchy/shell.toml")" "$ORIGINAL_SHELL_TOML"

@@ -14,7 +14,7 @@ Item {
   readonly property string currentDir: Quickshell.env("HOME") + "/.local/state/omarchy/current"
   readonly property string stateDir: {
     var override = String(Quickshell.env("STATE_DIR") || "")
-    return override !== "" ? override : Quickshell.env("HOME") + "/.local/state/omarchy/wallpaper-colors"
+    return override !== "" ? override : Quickshell.env("HOME") + "/.local/state/omarchy/omarchy-accent"
   }
   readonly property string stateUninstall: stateDir + "/uninstall.sh"
 
@@ -50,7 +50,7 @@ Item {
     Quickshell.execDetached([
       "bash", "-c",
       'u=$1; [[ -f $u ]] || u=$2; [[ -f $u ]] && exec bash "$u" --on-unload',
-      "wallpaper-colors-unload", root.stateUninstall, root.localUninstall
+      "omarchy-accent-unload", root.stateUninstall, root.localUninstall
     ])
   }
 
@@ -67,11 +67,11 @@ Item {
     command: ["bash", root.installBin, "--ensure"]
     stderr: StdioCollector {
       waitForEnd: true
-      onStreamFinished: if (String(text || "").trim()) console.warn("wallpaper-colors install:", String(text).trim())
+      onStreamFinished: if (String(text || "").trim()) console.warn("omarchy-accent install:", String(text).trim())
     }
     onExited: function(code) {
       if (code !== 0) {
-        console.warn("wallpaper-colors install failed with", code)
+        console.warn("omarchy-accent install failed with", code)
         root.scheduleRetry()
         return
       }
@@ -86,7 +86,7 @@ Item {
     command: [root.bin, "sync"]
     stderr: StdioCollector {
       waitForEnd: true
-      onStreamFinished: if (String(text || "").trim()) console.warn("wallpaper-colors sync:", String(text).trim())
+      onStreamFinished: if (String(text || "").trim()) console.warn("omarchy-accent sync:", String(text).trim())
     }
     onExited: function(code) {
       if (code !== 0) root.scheduleRetry()

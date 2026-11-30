@@ -2,7 +2,7 @@
 # Общие примитивы плагина. Подключается через source, не запускается напрямую.
 # Публичный API: bin/install, bin/wallpaper-colors, bin/uninstall.
 
-STATE_DIR=${STATE_DIR:-$HOME/.local/state/omarchy/wallpaper-colors}
+STATE_DIR=${STATE_DIR:-$HOME/.local/state/omarchy/omarchy-accent}
 CURRENT_DIR=$HOME/.local/state/omarchy/current
 THEMES_DIR=$HOME/.config/omarchy/themes
 
@@ -20,7 +20,7 @@ check_dep() {
   touch "$marker" 2>/dev/null || true
   if command -v omarchy-notification-send >/dev/null; then
     omarchy-notification-send -u critical "Omarchy Accent: missing dependency" \
-      "Install '$cmd' to enable wallpaper colors" >/dev/null 2>&1 || true
+      "Install '$cmd' to enable Omarchy Accent" >/dev/null 2>&1 || true
   fi
   return 1
 }

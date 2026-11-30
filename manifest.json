@@ -1,8 +1,8 @@
 {
   "schemaVersion": 1,
-  "id": "kich.wallpaper-colors-ru",
+  "id": "omarchy-accent",
   "name": "Omarchy Accent",
-  "version": "5.4.3",
+  "version": "5.5.0",
   "keepLoaded": true,
   "author": "Aditya Miskin, Jean Alvarado, kichcloud (rewrite)",
   "license": "MIT",

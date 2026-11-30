@@ -24,10 +24,10 @@ esac
 
 [[ -n ${HOME:-} ]] || { echo "uninstall: HOME is not set" >&2; exit 1; }
 
-STATE=${STATE_DIR:-$HOME/.local/state/omarchy/wallpaper-colors}
+STATE=${STATE_DIR:-$HOME/.local/state/omarchy/omarchy-accent}
 CURRENT=$HOME/.local/state/omarchy/current
 THEMES=$HOME/.config/omarchy/themes
-PLUGIN_ID=kich.wallpaper-colors-ru
+PLUGIN_ID=omarchy-accent
 
 on_unload=0
 if [[ $mode == --on-unload ]]; then
@@ -42,7 +42,7 @@ record_error() {
 }
 
 if [[ ! -d $STATE ]]; then
-  (( on_unload )) || printf 'wallpaper-colors is not installed\n'
+  (( on_unload )) || printf 'omarchy-accent is not installed\n'
   exit 0
 fi
 
@@ -169,7 +169,7 @@ fi
 
 rm -rf "$STATE"
 if (( on_unload )); then
-  printf 'wallpaper-colors cleaned up after unload\n'
+  printf 'omarchy-accent cleaned up after unload\n'
 else
-  printf 'wallpaper-colors uninstalled. Now run: omarchy plugin remove %s\n' "$PLUGIN_ID"
+  printf 'omarchy-accent uninstalled. Now run: omarchy plugin remove %s\n' "$PLUGIN_ID"
 fi

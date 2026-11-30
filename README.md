@@ -30,7 +30,7 @@ OpenCode или Folio — это остаётся за Omarchy и другими
 ## Установка
 
 ```bash
-omarchy plugin add https://github.com/kichcloud/omarchy-wallpaper-colors-ru.git --enable
+omarchy plugin add https://github.com/kichcloud/omarchy-accent.git --enable
 ```
 
 Нужны `matugen`, `jq`, `flock`, `sha256sum`, `timeout`, `bash`. `magick`
@@ -70,7 +70,7 @@ omarchy plugin add https://github.com/kichcloud/omarchy-wallpaper-colors-ru.git 
 ## Удаление
 
 ```bash
-omarchy plugin remove kich.wallpaper-colors-ru
+omarchy plugin remove omarchy-accent
 ```
 
 У плагинов Omarchy нет хуков удаления: команда сначала выключает плагин и
@@ -87,7 +87,7 @@ omarchy plugin remove kich.wallpaper-colors-ru
 
 ## Состояние
 
-`~/.local/state/omarchy/wallpaper-colors/`: `mode`, `off`, `picks.json`,
+`~/.local/state/omarchy/omarchy-accent/`: `mode`, `off`, `picks.json`,
 `sources.json`, `managed.json` (backup, hash, image, `assets`, `asset_palette`),
 `backups/`, `install-version`, `schema-version`, `last-error`, `missing-*`.
 
@@ -109,7 +109,7 @@ omarchy plugin validate .
 ломает перекраску, обновление или удаление.
 
 - **`manifest.json`: `id`, `kinds`, `entryPoints`.** `id` —
-  `kich.wallpaper-colors-ru`; точки входа — `Service.qml` и `BarWidget.qml`.
+  `omarchy-accent`; точки входа — `Service.qml` и `BarWidget.qml`.
   По этим именам Omarchy запускает плагин и хранит его настройки.
 - **Имена и пути точек входа.** `Service.qml`, `BarWidget.qml`, `bin/install`,
   `bin/wallpaper-colors`, `bin/uninstall`, `bin/login-assets`,

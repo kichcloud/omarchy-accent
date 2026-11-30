@@ -9,8 +9,8 @@ import qs.Ui
 // и курсор остаются за штатными механизмами Omarchy.
 Panel {
   id: root
-  moduleName: "kich.wallpaper-colors-ru"
-  ipcTarget: "kich.wallpaper-colors-ru"
+  moduleName: "omarchy-accent"
+  ipcTarget: "omarchy-accent"
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
@@ -19,7 +19,7 @@ Panel {
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
   readonly property string stateDir: {
     var override = String(Quickshell.env("STATE_DIR") || "")
-    return override !== "" ? override : Quickshell.env("HOME") + "/.local/state/omarchy/wallpaper-colors"
+    return override !== "" ? override : Quickshell.env("HOME") + "/.local/state/omarchy/omarchy-accent"
   }
   readonly property string plymouthLogo: String(Quickshell.env("PLYMOUTH_THEME_DIR") ||
     "/usr/share/plymouth/themes/omarchy") + "/logo.png"
