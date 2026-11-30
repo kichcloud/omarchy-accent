@@ -95,6 +95,13 @@ exit 0
 SH
   chmod +x "$STUBS/omarchy-notification-send"
 
+  cat >"$STUBS/omarchy-launch-floating-terminal-with-presentation" <<'SH'
+#!/bin/sh
+echo "floating-terminal $*" >>"$LOG"
+exit 0
+SH
+  chmod +x "$STUBS/omarchy-launch-floating-terminal-with-presentation"
+
   cat >"$STUBS/matugen" <<'PY'
 #!/usr/bin/env python3
 import json

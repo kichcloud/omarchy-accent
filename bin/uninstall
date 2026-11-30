@@ -41,6 +41,58 @@ record_error() {
   printf '%s %s\n' "$(date -Is)" "$*" >>"$STATE/last-error" 2>/dev/null || true
 }
 
+# managed.json хранит абсолютные пути. Если state перенесли при смене id
+# плагина, путь указывает на старый каталог, но файл остался в новом
+# $STATE/backups под тем же именем — ищем его там, чтобы не терять бэкап.
+resolve_backup() {
+  local path=$1 candidate
+  [[ -n $path ]] || return 0
+  [[ -f $path ]] && { printf '%s\n' "$path"; return 0; }
+  candidate=$STATE/backups/${path##*/}
+  [[ -f $candidate ]] && { printf '%s\n' "$candidate"; return 0; }
+  printf '%s\n' "$path"
+}
+
+stock_theme_dir() {
+  printf '%s\n' "${OMARCHY_PATH:-/usr/share/omarchy}/themes/$1"
+}
+
+# Бэкап может быть не оригинальной темой: ранние версии плагина писали
+# палитру в оверлей без бэкапа, и следующий бэкап снимался уже с генерата.
+# Такая палитра совпадает с текущей везде, кроме accent — значит это наш
+# мусор, и возвращать надо стоковую тему, а не зелёный accent из бэкапа.
+plugin_palette_backup() {
+  local backup=$1 current=$2
+  [[ -f $backup && -f $current ]] || return 1
+  diff -q <(grep -v '^[[:space:]]*accent[[:space:]]*=' "$backup") \
+          <(grep -v '^[[:space:]]*accent[[:space:]]*=' "$current") >/dev/null 2>&1
+}
+
+# Пересборка экрана логина из активированной темы. Стоковая `omarchy theme set`
+# не трогает Plymouth/SDDM, а привилегий без пароля у плагина нет: открываем
+# штатный плавающий терминал, где пользователь подтвердит sudo.
+rebuild_login() {
+  local theme=$1
+  [[ $theme =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+  if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then
+    # Лаунчер живёт, пока команда в терминале не завершится (в том числе пока
+    # ждёт пароль sudo). Не блокируем им выгрузку сервиса и очистку state.
+    omarchy-launch-floating-terminal-with-presentation \
+      omarchy-plymouth-set-by-theme "$theme" </dev/null >/dev/null 2>&1 &
+    return 0
+  fi
+  if command -v sudo >/dev/null 2>&1 && sudo -n -v >/dev/null 2>&1; then
+    omarchy plymouth set-by-theme "$theme" </dev/null >/dev/null 2>&1 || return 1
+    return 0
+  fi
+  if command -v omarchy-notification-send >/dev/null 2>&1; then
+    omarchy-notification-send -u normal "Omarchy Accent" \
+      "Экран логина нужно пересобрать: omarchy plymouth set-by-theme $theme" \
+      >/dev/null 2>&1 || true
+  fi
+  return 1
+}
+
 if [[ ! -d $STATE ]]; then
   (( on_unload )) || printf 'omarchy-accent is not installed\n'
   exit 0
@@ -77,9 +129,10 @@ changed=0
 failed=0
 
 restore_theme() {
-  local theme=$1 backup=$2 assets=${3:-} target tmp name abackup
+  local theme=$1 backup=$2 assets=${3:-} target tmp name abackup source stock use_stock=0
   local -a asset_names=(unlock.png preview-unlock.png)
   [[ -n $assets ]] || assets='{}'
+  backup=$(resolve_backup "$backup")
   case $theme in
     ""|.|..|*/*)
       echo "uninstall: invalid theme name '$theme'" >&2
@@ -87,24 +140,39 @@ restore_theme() {
       ;;
   esac
 
-  # Все бэкапы проверяем до изменений: partial restore хуже, чем отказ.
-  if [[ -n $backup && ! -f $backup ]]; then
-    echo "uninstall: backup for '$theme' is missing: $backup" >&2
-    return 1
+  stock=$(stock_theme_dir "$theme")
+  target=$THEMES/$theme/colors.toml
+  if [[ -f $stock/colors.toml ]] &&
+     { [[ -z $backup ]] || plugin_palette_backup "$backup" "$target"; }; then
+    use_stock=1
   fi
-  for name in "${asset_names[@]}"; do
-    abackup=$(jq -r --arg n "$name" '.[$n].backup // ""' <<<"$assets") || return 1
-    if [[ -n $abackup && ! -f $abackup ]]; then
-      echo "uninstall: backup for '$theme/$name' is missing: $abackup" >&2
+
+  # Все бэкапы проверяем до изменений: partial restore хуже, чем отказ.
+  # При возврате к стоковой теме её файлы уже проверены наличием.
+  if (( ! use_stock )); then
+    if [[ -n $backup && ! -f $backup ]]; then
+      echo "uninstall: backup for '$theme' is missing: $backup" >&2
       return 1
     fi
-  done
+    for name in "${asset_names[@]}"; do
+      abackup=$(jq -r --arg n "$name" '.[$n].backup // ""' <<<"$assets") || return 1
+      abackup=$(resolve_backup "$abackup")
+      if [[ -n $abackup && ! -f $abackup ]]; then
+        echo "uninstall: backup for '$theme/$name' is missing: $abackup" >&2
+        return 1
+      fi
+    done
+  fi
 
-  target=$THEMES/$theme/colors.toml
-  if [[ -n $backup ]]; then
+  if (( use_stock )); then
+    source=$stock/colors.toml
+  else
+    source=$backup
+  fi
+  if [[ -n $source ]]; then
     mkdir -p "$THEMES/$theme" || return 1
     tmp=$(mktemp "$THEMES/$theme/.colors.XXXXXX") || return 1
-    if ! cp -f -- "$backup" "$tmp" || ! mv -f "$tmp" "$target"; then
+    if ! cp -f -- "$source" "$tmp" || ! mv -f "$tmp" "$target"; then
       rm -f "$tmp"
       return 1
     fi
@@ -114,7 +182,13 @@ restore_theme() {
 
   [[ -d $THEMES/$theme ]] || return 0
   for name in "${asset_names[@]}"; do
-    abackup=$(jq -r --arg n "$name" '.[$n].backup // ""' <<<"$assets") || return 1
+    if (( use_stock )); then
+      abackup=$stock/$name
+      [[ -f $abackup ]] || abackup=
+    else
+      abackup=$(jq -r --arg n "$name" '.[$n].backup // ""' <<<"$assets") || return 1
+      abackup=$(resolve_backup "$abackup")
+    fi
     target=$THEMES/$theme/$name
     if [[ -n $abackup ]]; then
       tmp=$(mktemp "$THEMES/$theme/.asset.XXXXXX") || return 1
@@ -141,15 +215,20 @@ if [[ -f $STATE/managed.json ]]; then
     record_error "uninstall: managed.json is invalid"
     exit 1
   fi
-  while IFS=$'\t' read -r theme backup assets; do
+  # Таб — пробельный символ IFS, поэтому пустой backup в записи сдвигал поля
+  # и `{}` принимался за путь. Разделяем NUL, которого в JSON-значениях нет.
+  while IFS= read -r -d '' theme &&
+        IFS= read -r -d '' backup &&
+        IFS= read -r -d '' assets; do
     [[ -n $theme ]] || continue
     if restore_theme "$theme" "$backup" "$assets"; then
       changed=1
     else
       failed=1
     fi
-  done < <(jq -r 'to_entries[] |
-    [.key, (.value.backup // ""), ((.value.assets // {}) | tojson)] | @tsv' \
+  done < <(jq -j 'to_entries[] |
+    (.key, "\u0000", (.value.backup // ""), "\u0000",
+     ((.value.assets // {}) | tojson), "\u0000")' \
     "$STATE/managed.json" 2>/dev/null || true)
 fi
 
@@ -158,6 +237,10 @@ if (( changed )); then
   if [[ -n $theme ]]; then
     OMARCHY_THEME_SKIP_BACKGROUND=1 omarchy theme set "$theme" >/dev/null 2>&1 ||
       echo "uninstall: could not re-apply the active theme; run 'omarchy theme set $theme'" >&2
+    # Стоковая theme set не трогает Plymouth/SDDM: пересобираем логин из
+    # восстановленной темы. sudo подтверждает пользователь в плавающем терминале.
+    rebuild_login "$theme" ||
+      echo "uninstall: could not start login theme rebuild; run 'omarchy plymouth set-by-theme $theme'" >&2
   fi
 fi
 

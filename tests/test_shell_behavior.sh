@@ -327,4 +327,30 @@ check 'сбой палитры пишется в stderr' test -s "$TMP/palette.e
 check 'сбой палитры пишется в last-error' test -s "$STATE/last-error"
 check 'временные файлы не остались' test -z "$(find "$STATE" -maxdepth 1 -name '.work.*' -print -quit)"
 
+# --- "Тема по умолчанию": стоковая тема вместо зелёного генерата из бэкапа ---
+STOCK=$TMP/share/omarchy/themes/wallpaper-glass
+mkdir -p "$STOCK"
+printf 'stock palette\naccent = "#7fbbb3"\n' >"$STOCK/colors.toml"
+printf 'stock unlock\n' >"$STOCK/unlock.png"
+printf 'stock preview\n' >"$STOCK/preview-unlock.png"
+printf 'mode = "dark"\naccent = "#b2c5ff"\nbackground = "#151e33"\n' \
+  >"$THEMES/wallpaper-glass/colors.toml"
+dirty=$(mktemp "$STATE/backups/wallpaper-glass.dirty.XXXXXX.toml")
+printf 'mode = "dark"\naccent = "#00FF00"\nbackground = "#151e33"\n' >"$dirty"
+jq -n --arg b "$dirty" \
+  '{"wallpaper-glass": {backup:$b, hash:"", image:"", assets:{}, asset_palette:""}}' \
+  >"$STATE/managed.json"
+: >"$LOG"
+OMARCHY_PATH="$TMP/share/omarchy" $BIN/wallpaper-colors reset >/dev/null 2>&1
+check 'reset вернул стоковую палитру' grep -q 'stock palette' "$THEMES/wallpaper-glass/colors.toml"
+check 'reset убрал зелёный акцент' eq "$(grep -c '#00FF00' "$THEMES/wallpaper-glass/colors.toml" || true)" 0
+check 'reset вернул стоковый unlock.png' grep -q 'stock unlock' "$THEMES/wallpaper-glass/unlock.png"
+check 'reset вернул стоковый preview-unlock.png' grep -q 'stock preview' "$THEMES/wallpaper-glass/preview-unlock.png"
+for _ in $(seq 1 20); do
+  grep -q 'floating-terminal omarchy-plymouth-set-by-theme wallpaper-glass' "$LOG" && break
+  sleep 0.05
+done
+check 'reset запустил пересборку логина' \
+  grep -q 'floating-terminal omarchy-plymouth-set-by-theme wallpaper-glass' "$LOG"
+
 report

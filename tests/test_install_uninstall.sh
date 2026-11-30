@@ -79,7 +79,31 @@ check 'uninstall сохраняет state при ошибке' test -f "$STATE/m
 check 'uninstall не удаляет colors.toml без бэкапа' test -f "$THEMES/wallpaper-glass/colors.toml"
 mv "$TMP/managed.json" "$STATE/managed.json"
 
-"$STATE/uninstall.sh" >/dev/null 2>&1
+# Перенос каталога state (смена id плагина): managed.json всё ещё ссылается на
+# старый абсолютный путь, но файл лежит в новом state/backups под тем же именем.
+cp "$STATE/managed.json" "$TMP/managed.json"
+backup_name=$(jq -r '."wallpaper-glass".backup | split("/") | last' "$STATE/managed.json")
+jq --arg p "$TMP/old-state/backups/$backup_name" \
+  '."wallpaper-glass".backup = $p' "$STATE/managed.json" >"$TMP/managed.moved.json"
+mv "$TMP/managed.moved.json" "$STATE/managed.json"
+printf '{"bar":{"layout":{"right":[]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
+out=$("$STATE/uninstall.sh" --on-unload 2>&1)
+check 'unload после переноса state не падает' eq "$out" ""
+check 'unload после переноса возвращает тему' grep -q 'original theme palette' "$THEMES/wallpaper-glass/colors.toml"
+check 'unload после переноса удаляет state' test ! -d "$STATE"
+printf '%s\n' "$ORIGINAL_SHELL_JSON" >"$HOME_DIR/.config/omarchy/shell.json"
+"$BIN/install" >/dev/null 2>&1 || { echo "reinstall after state move failed"; exit 1; }
+
+# Запись о теме без исходного colors.toml: пустой backup не должен сдвигать
+# поля при разборе managed.json (таб — пробельный символ IFS).
+jq '."empty-theme" = {backup: "", assets: {}}' "$STATE/managed.json" >"$TMP/managed.empty.json"
+mv "$TMP/managed.empty.json" "$STATE/managed.json"
+set +e
+out=$("$STATE/uninstall.sh" 2>&1)
+rc=$?
+set -e
+check 'uninstall не падает на записи без бэкапа' eq "$rc" 0
+check 'uninstall не ищет несуществующий бэкап' eq "$(grep -c 'backup.*missing' <<<"$out" || true)" 0
 
 check 'хук не появился после uninstall' test ! -e "$HOME_DIR/.config/omarchy/hooks/theme-set.d/omarchy-accent"
 check 'colors.toml восстановлен' grep -q 'original theme palette' "$THEMES/wallpaper-glass/colors.toml"
@@ -102,5 +126,36 @@ rm -rf "$COPY"
 check 'state uninstall работает без каталога плагина' bash "$STATE/uninstall.sh"
 check 'state uninstall после удаления плагина удалил state' test ! -d "$STATE"
 check 'state uninstall вернул исходную палитру' grep -q 'original theme palette' "$THEMES/wallpaper-glass/colors.toml"
+
+# --- возврат к стоковой теме и пересборка логина ---
+# Бэкап от предыдущей генерации: та же палитра, но зелёный accent. Такой
+# бэкап — не оригинальная тема: при uninstall берём стоковую тему и логин.
+"$BIN/install" >/dev/null 2>&1 || { echo "reinstall for stock test failed"; exit 1; }
+STOCK=$TMP/share/omarchy/themes/wallpaper-glass
+mkdir -p "$STOCK"
+printf 'stock palette\naccent = "#7fbbb3"\n' >"$STOCK/colors.toml"
+printf 'stock unlock\n' >"$STOCK/unlock.png"
+printf 'stock preview\n' >"$STOCK/preview-unlock.png"
+
+dirty=$(mktemp "$STATE/backups/wallpaper-glass.dirty.XXXXXX.toml")
+grep -v '^[[:space:]]*accent[[:space:]]*=' "$THEMES/wallpaper-glass/colors.toml" >"$dirty"
+printf 'accent = "#00FF00"\n' >>"$dirty"
+jq --arg b "$dirty" '."wallpaper-glass".backup = $b' "$STATE/managed.json" >"$TMP/managed.dirty.json"
+mv "$TMP/managed.dirty.json" "$STATE/managed.json"
+
+printf '{"bar":{"layout":{"right":[]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
+: >"$LOG"
+OMARCHY_PATH="$TMP/share/omarchy" "$STATE/uninstall.sh" --on-unload >/dev/null 2>&1
+check 'uninstall вернул стоковую палитру' grep -q 'stock palette' "$THEMES/wallpaper-glass/colors.toml"
+check 'uninstall убрал зелёный акцент' eq "$(grep -c '#00FF00' "$THEMES/wallpaper-glass/colors.toml" || true)" 0
+check 'uninstall вернул стоковый unlock.png' grep -q 'stock unlock' "$THEMES/wallpaper-glass/unlock.png"
+check 'uninstall вернул стоковый preview-unlock.png' grep -q 'stock preview' "$THEMES/wallpaper-glass/preview-unlock.png"
+check 'uninstall применил тему' grep -q 'omarchy theme set wallpaper-glass' "$LOG"
+for _ in $(seq 1 20); do
+  grep -q 'floating-terminal omarchy-plymouth-set-by-theme wallpaper-glass' "$LOG" && break
+  sleep 0.05
+done
+check 'uninstall запустил пересборку логина' \
+  grep -q 'floating-terminal omarchy-plymouth-set-by-theme wallpaper-glass' "$LOG"
 
 report
