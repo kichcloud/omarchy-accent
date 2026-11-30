@@ -9,9 +9,11 @@
 ## Происхождение
 
 Плагин — форк [omarchy-wallpaper-colors](https://github.com/adityamiskin/omarchy-wallpaper-colors)
-авторства Aditya Miskin (MIT, исходная лицензия сохранена в `LICENSE`). Общая
-git-история сохранена. Все доработки после форка — код, тесты и документация —
-выполнялись исключительно ИИ-агентом OpenCode, без ручного редактирования.
+авторства Aditya Miskin (MIT, исходная лицензия сохранена в `LICENSE`).
+Корневая git-история апстрима сохранена до коммита `3f78fbe`, а последующие
+доработки сжаты в логические коммиты. Все доработки после форка — код, тесты и
+документация — выполнялись исключительно ИИ-агентом OpenCode, без ручного
+редактирования.
 
 ## Возможности
 
@@ -41,6 +43,11 @@ OpenCode или Folio — это остаётся за Omarchy и другими
 ```bash
 omarchy plugin add https://github.com/kichcloud/omarchy-accent.git --enable
 ```
+
+ID плагина — `io.github.kichcloud.omarchy-accent`. Если у вас установлена
+старая версия с ID `omarchy-accent`, сначала удалите её командой
+`omarchy plugin remove omarchy-accent` — она вернёт исходную тему, затем
+выполните команду выше.
 
 Нужны `matugen`, `jq`, `flock`, `sha256sum`, `timeout`, `bash`. `magick`
 (ImageMagick) — только для ассетов экрана логина: без него палитра работает
@@ -79,7 +86,7 @@ omarchy plugin add https://github.com/kichcloud/omarchy-accent.git --enable
 ## Удаление
 
 ```bash
-omarchy plugin remove omarchy-accent
+omarchy plugin remove io.github.kichcloud.omarchy-accent
 ```
 
 У плагинов Omarchy нет хуков удаления: команда сначала выключает плагин и
@@ -96,7 +103,7 @@ omarchy plugin remove omarchy-accent
 
 ## Состояние
 
-`~/.local/state/omarchy/omarchy-accent/`: `mode`, `off`, `picks.json`,
+`~/.local/state/omarchy/io.github.kichcloud.omarchy-accent/`: `mode`, `off`, `picks.json`,
 `sources.json`, `managed.json` (backup, hash, image, `assets`, `asset_palette`),
 `backups/`, `install-version`, `schema-version`, `last-error`, `missing-*`.
 
@@ -118,7 +125,7 @@ omarchy plugin validate .
 ломает перекраску, обновление или удаление.
 
 - **`manifest.json`: `id`, `kinds`, `entryPoints`.** `id` —
-  `omarchy-accent`; точки входа — `Service.qml` и `BarWidget.qml`.
+  `io.github.kichcloud.omarchy-accent`; точки входа — `Service.qml` и `BarWidget.qml`.
   По этим именам Omarchy запускает плагин и хранит его настройки.
 - **Имена и пути точек входа.** `Service.qml`, `BarWidget.qml`, `bin/install`,
   `bin/wallpaper-colors`, `bin/uninstall`, `bin/login-assets`,

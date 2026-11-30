@@ -65,7 +65,7 @@ if "$ROOT/bin/wallpaper-colors" sync; then
   # необязательных ассетов логина не терялась при установке.
 else
   log_error "install finished with errors"
-  printf 'installed omarchy-accent %s (palette pending)\n' "$VERSION"
+  printf 'installed Omarchy Accent %s (palette pending)\n' "$VERSION"
   exit 1
 fi
-printf 'installed omarchy-accent %s\n' "$VERSION"
+printf 'installed Omarchy Accent %s\n' "$VERSION"

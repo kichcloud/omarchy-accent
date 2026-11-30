@@ -2,7 +2,7 @@
 # Общие примитивы плагина. Подключается через source, не запускается напрямую.
 # Публичный API: bin/install, bin/wallpaper-colors, bin/uninstall.
 
-STATE_DIR=${STATE_DIR:-$HOME/.local/state/omarchy/omarchy-accent}
+STATE_DIR=${STATE_DIR:-$HOME/.local/state/omarchy/io.github.kichcloud.omarchy-accent}
 CURRENT_DIR=$HOME/.local/state/omarchy/current
 THEMES_DIR=$HOME/.config/omarchy/themes
 

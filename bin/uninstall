@@ -24,10 +24,10 @@ esac
 
 [[ -n ${HOME:-} ]] || { echo "uninstall: HOME is not set" >&2; exit 1; }
 
-STATE=${STATE_DIR:-$HOME/.local/state/omarchy/omarchy-accent}
+STATE=${STATE_DIR:-$HOME/.local/state/omarchy/io.github.kichcloud.omarchy-accent}
 CURRENT=$HOME/.local/state/omarchy/current
 THEMES=$HOME/.config/omarchy/themes
-PLUGIN_ID=omarchy-accent
+PLUGIN_ID=io.github.kichcloud.omarchy-accent
 
 on_unload=0
 if [[ $mode == --on-unload ]]; then
@@ -90,7 +90,7 @@ rebuild_login() {
 }
 
 if [[ ! -d $STATE ]]; then
-  (( on_unload )) || printf 'omarchy-accent is not installed\n'
+  (( on_unload )) || printf 'Omarchy Accent is not installed\n'
   exit 0
 fi
 
@@ -248,7 +248,7 @@ fi
 
 rm -rf "$STATE"
 if (( on_unload )); then
-  printf 'omarchy-accent cleaned up after unload\n'
+  printf 'Omarchy Accent cleaned up after unload\n'
 else
-  printf 'omarchy-accent uninstalled. Now run: omarchy plugin remove %s\n' "$PLUGIN_ID"
+  printf 'Omarchy Accent uninstalled. Now run: omarchy plugin remove %s\n' "$PLUGIN_ID"
 fi
