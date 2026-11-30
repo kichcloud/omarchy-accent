@@ -69,20 +69,16 @@ plugin_palette_backup() {
 }
 
 # Пересборка экрана логина из активированной темы. Стоковая `omarchy theme set`
-# не трогает Plymouth/SDDM, а привилегий без пароля у плагина нет: открываем
-# штатный плавающий терминал, где пользователь подтвердит sudo.
+# не трогает Plymouth/SDDM. Плагин сам не повышает привилегии: он только открывает
+# штатный плавающий терминал, где Omarchy запросит пароль у пользователя.
 rebuild_login() {
   local theme=$1
   [[ $theme =~ ^[A-Za-z0-9._-]+$ ]] || return 1
   if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then
     # Лаунчер живёт, пока команда в терминале не завершится (в том числе пока
-    # ждёт пароль sudo). Не блокируем им выгрузку сервиса и очистку state.
+    # ждёт подтверждения прав). Не блокируем выгрузку сервиса и очистку state.
     omarchy-launch-floating-terminal-with-presentation \
       omarchy-plymouth-set-by-theme "$theme" </dev/null >/dev/null 2>&1 &
-    return 0
-  fi
-  if command -v sudo >/dev/null 2>&1 && sudo -n -v >/dev/null 2>&1; then
-    omarchy plymouth set-by-theme "$theme" </dev/null >/dev/null 2>&1 || return 1
     return 0
   fi
   if command -v omarchy-notification-send >/dev/null 2>&1; then

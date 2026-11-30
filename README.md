@@ -4,6 +4,8 @@
 пользовательский оверлей `~/.config/omarchy/themes/<тема>/` и не меняет
 стоковые файлы Omarchy.
 
+`preview.png` — стилизованная иллюстрация виджета, не скриншот.
+
 ## Происхождение
 
 Плагин — форк [omarchy-wallpaper-colors](https://github.com/adityamiskin/omarchy-wallpaper-colors)
@@ -157,7 +159,7 @@ omarchy plugin validate .
 - **Индикатор логина.** `sources` обязан отдавать `login_pending` и
   `last_error`; `BarWidget` следит за `managed.json`, `last-error` и
   `$PLYMOUTH_THEME_DIR/logo.png`. Проверка Plymouth/SDDM идёт только по mtime
-  и хэшу палитры, без sudo и без записи в `/usr/share`.
+  и хэшу палитры, без запроса прав root и без записи в `/usr/share`.
 - **Границы привилегий.** Никаких `NOPASSWD`, sudoers, демонов и записи в
   `/usr/share` со стороны плагина: Apply открывает плавающий терминал со
   стоковой командой Omarchy.

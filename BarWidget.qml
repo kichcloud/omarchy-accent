@@ -150,7 +150,7 @@ Panel {
       onStreamFinished: {
         root.loading = false
         try {
-          var r = JSON.parse(String(text || "").trim())
+          let r = JSON.parse(String(text || "").trim())
           root.colors = r.colors; root.theme = r.theme; root.mode = r.mode || "auto"
           root.locked = r.locked; root.active = r.active
           root.error = ""

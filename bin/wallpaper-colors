@@ -218,14 +218,10 @@ rebuild_login() {
   local name=$1
   [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || return 1
   if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then
-    # Лаунчер ждёт завершения команды в терминале (в том числе ввода пароля
-    # sudo) — не держим из-за него вызов панели.
+    # Лаунчер ждёт завершения команды в терминале (в том числе подтверждения
+    # прав) — не держим из-за него вызов панели.
     omarchy-launch-floating-terminal-with-presentation \
       omarchy-plymouth-set-by-theme "$name" </dev/null >/dev/null 2>&1 &
-    return 0
-  fi
-  if command -v sudo >/dev/null 2>&1 && sudo -n -v >/dev/null 2>&1; then
-    omarchy plymouth set-by-theme "$name" </dev/null >/dev/null 2>&1 || return 1
     return 0
   fi
   if command -v omarchy-notification-send >/dev/null 2>&1; then
