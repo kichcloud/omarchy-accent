@@ -1,0 +1,95 @@
+#!/bin/bash
+# Генерация ассетов экрана логина из уже применённой палитры темы.
+#
+#   login-assets <colors.toml> <output-dir>
+#
+# Создаёт в <output-dir>:
+#   unlock.png         — стоковый логотип Plymouth, подкрашенный в accent;
+#   preview-unlock.png — превью для штатной карусели «Unlock».
+#
+# Композиция превью повторяет omarchy-plymouth-preview, но не открывает imv.
+# Ничего привилегированного здесь нет: файлы пишутся в пользовательский
+# оверлей темы, а применение остаётся за omarchy-plymouth-set-by-theme.
+set -euo pipefail
+
+if (( $# != 2 )); then
+  echo "usage: login-assets <colors.toml> <output-dir>" >&2
+  exit 2
+fi
+palette=$1
+out=$2
+
+[[ -f $palette ]] || { echo "login-assets: no palette at $palette" >&2; exit 1; }
+command -v magick >/dev/null || { echo "login-assets: magick is required" >&2; exit 3; }
+command -v awk >/dev/null || { echo "login-assets: awk is required" >&2; exit 3; }
+
+read_color() {
+  local key=$1 value
+  value=$(grep -m1 -E "^$key = \"#[0-9a-fA-F]{6}\"" "$palette" | sed -E 's/^[^=]+= *"([^"]+)".*/\1/') || true
+  [[ $value =~ ^#[0-9a-fA-F]{6}$ ]] || {
+    echo "login-assets: missing '$key' in $palette" >&2
+    return 1
+  }
+  printf '%s\n' "${value#\#}"
+}
+
+accent=$(read_color accent)
+bg=$(read_color background)
+fg=$(read_color foreground)
+
+omarchy_path=${OMARCHY_PATH:-/usr/share/omarchy}
+source_dir=$omarchy_path/default/plymouth
+source_logo=$source_dir/logo.png
+[[ -f $source_logo ]] || {
+  echo "login-assets: $source_logo is missing" >&2
+  exit 1
+}
+
+mkdir -p -- "$out"
+# Стейджинг рядом с целью: mv в пределах одного каталога атомарен.
+stage=$(mktemp -d "$out/.login-assets.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+
+# Ровно та же операция, которой стоковые темы красят свой unlock.png:
+#   magick logo.png -channel RGB +level-colors '#accent','#accent' unlock.png
+magick "$source_logo" -channel RGB +level-colors "#$accent","#$accent" "$stage/unlock.png"
+
+# --- превью в стиле omarchy-plymouth-preview, без финального imv ---
+for asset in bullet.png entry.png lock.png; do
+  cp -f -- "$source_dir/$asset" "$stage/$asset"
+  magick "$stage/$asset" -channel RGB +level-colors "#$fg","#$fg" "$stage/$asset"
+done
+
+canvas_w=1920
+canvas_h=1080
+logo_w=$(magick identify -format '%w' "$stage/unlock.png")
+logo_h=$(magick identify -format '%h' "$stage/unlock.png")
+entry_w=$(magick identify -format '%w' "$stage/entry.png")
+entry_h=$(magick identify -format '%h' "$stage/entry.png")
+lock_h=$(awk "BEGIN{print int($entry_h * 0.8)}")
+lock_w=$(awk "BEGIN{print int(84 * $lock_h / 96)}")
+
+logo_x=$(( (canvas_w - logo_w) / 2 ))
+logo_y=$(( (canvas_h - logo_h) / 2 ))
+entry_x=$(( (canvas_w - entry_w) / 2 ))
+entry_y=$(( logo_y + logo_h + 40 ))
+lock_x=$(( entry_x - lock_w - 15 ))
+lock_y=$(( entry_y + entry_h / 2 - lock_h / 2 ))
+bullet_y=$(( entry_y + entry_h / 2 - 4 ))
+
+bullet_args=()
+for i in 0 1 2 3; do
+  bx=$(( entry_x + 20 + i * 12 ))
+  bullet_args+=( '(' "$stage/bullet.png" -resize 7x7 ')' -geometry +"${bx}"+"${bullet_y}" -composite )
+done
+
+magick -size "${canvas_w}x${canvas_h}" "xc:#$bg" \
+  "$stage/unlock.png" -geometry +"${logo_x}"+"${logo_y}" -composite \
+  "$stage/entry.png" -geometry +"${entry_x}"+"${entry_y}" -composite \
+  '(' "$stage/lock.png" -resize "${lock_w}x${lock_h}" ')' \
+  -geometry +"${lock_x}"+"${lock_y}" -composite \
+  "${bullet_args[@]}" \
+  "$stage/preview-unlock.png"
+
+mv -f -- "$stage/unlock.png" "$out/unlock.png"
+mv -f -- "$stage/preview-unlock.png" "$out/preview-unlock.png"

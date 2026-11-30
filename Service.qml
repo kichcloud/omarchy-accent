@@ -20,6 +20,26 @@ Item {
 
   property bool installed: false
   property bool pending: false
+  property int retries: 0
+
+  // Сбой apply не должен ждать следующей смены темы или обоев. Повторяем с
+  // задержкой, но не бесконечно: сломанный matugen иначе зациклил бы сервис.
+  function scheduleRetry() {
+    if (root.retries >= 3) return
+    root.retries++
+    retryTimer.restart()
+  }
+
+  Timer {
+    id: retryTimer
+    interval: 10000
+    repeat: false
+    onTriggered: {
+      if (!root.installed) installProc.running = true
+      else if (syncProc.running) root.pending = true
+      else root.sync()
+    }
+  }
 
   // Omarchy 4.5 не запускает хуки при `omarchy plugin remove`: плагин сначала
   // выключается (сервис уничтожается), затем каталог удаляется. Поэтому
@@ -50,7 +70,12 @@ Item {
       onStreamFinished: if (String(text || "").trim()) console.warn("wallpaper-colors install:", String(text).trim())
     }
     onExited: function(code) {
-      if (code !== 0) console.warn("wallpaper-colors install failed with", code)
+      if (code !== 0) {
+        console.warn("wallpaper-colors install failed with", code)
+        root.scheduleRetry()
+        return
+      }
+      root.retries = 0
       root.installed = true
       root.sync()
     }
@@ -63,7 +88,9 @@ Item {
       waitForEnd: true
       onStreamFinished: if (String(text || "").trim()) console.warn("wallpaper-colors sync:", String(text).trim())
     }
-    onExited: {
+    onExited: function(code) {
+      if (code !== 0) root.scheduleRetry()
+      else root.retries = 0
       if (!root.pending) return
       root.pending = false
       root.sync()
@@ -73,15 +100,24 @@ Item {
   // Omarchy не шлёт отдельного события смены обоев. FileView следит за
   // theme.name и ссылкой background: Quickshell дополнительно слушает
   // родительский каталог, поэтому atomic replace ссылки тоже виден.
+  // preload: false важен — иначе FileView читает содержимое ссылки, то есть
+  // весь файл обоев (до десятков мегабайт) в память shell. Нам нужен только
+  // сигнал: сам палитровый скрипт заново читает тему и обои.
   FileView {
     path: root.currentDir + "/theme.name"
+    preload: false
     watchChanges: true
     printErrors: false
-    onFileChanged: { reload(); if (root.installed) root.sync() }
+    // reapply вызывает omarchy theme set, который безусловно переписывает
+    // theme.name. Это следствие нашего же sync, а не смена темы: не плодим
+    // повторный цикл. Настоящая смена темы меняет ещё и background — он
+    // отслеживается ниже и поставит sync в очередь, если тот уже идёт.
+    onFileChanged: if (root.installed && !syncProc.running) root.sync()
   }
 
   FileView {
     path: root.currentDir + "/background"
+    preload: false
     watchChanges: true
     printErrors: false
     onFileChanged: if (root.installed) root.sync()

@@ -43,14 +43,65 @@ palette_json() {
     palettes: {primary: {"40": {color: $c}, "90": {color: $c}}}
   }'
 }
+# Первая строка — сырой preview, он сохраняет регистр; сравниваем палитру.
+palette_only() { jq -r --arg mode dark -f "$BIN/colors.jq" | tail -n +2; }
 check 'colors.jq: регистр не важен' eq \
-  "$(palette_json '#AABBCC' | jq -r --arg mode dark -f "$BIN/colors.jq")" \
-  "$(palette_json '#aabbcc' | jq -r --arg mode dark -f "$BIN/colors.jq")"
+  "$(palette_json '#AABBCC' | palette_only)" \
+  "$(palette_json '#aabbcc' | palette_only)"
 
 sources=$($BIN/wallpaper-colors sources)
 check 'sources: валидный JSON с двумя цветами' jq -e '(.colors | length) == 2 and .theme == "wallpaper-glass"' <<<"$sources" >/dev/null
+check 'sources: preview берётся из primary' \
+  jq -e --argjson c '["#112233","#445566"]' '.colors == $c' <<<"$sources" >/dev/null
 check 'sources кэшируется' test -f "$STATE/sources.json"
 check 'версия установки записана' eq "$(file "$STATE/install-version")" "$(jq -r .version "$ROOT/manifest.json")"
+
+# --- CLI не трогает диск без необходимости ---
+check 'sources не создаёт off' test ! -e "$STATE/off"
+cache_ino=$(stat -c %i "$STATE/sources.json")
+$BIN/wallpaper-colors sources >/dev/null
+check 'sources не переписывает неизменённый кэш' \
+  eq "$(stat -c %i "$STATE/sources.json")" "$cache_ino"
+
+# --- кэш палитр: повторный выбор не пересчитывает matugen ---
+: >"$TMP/matugen.log"
+$BIN/wallpaper-colors pick 0 >/dev/null
+check 'pick из кэша не вызывает matugen' test ! -s "$TMP/matugen.log"
+
+# --- повторный pick не переприменяет тему и не переписывает выбор ---
+$BIN/wallpaper-colors pick 1 >/dev/null
+: >"$LOG"
+pick_ino=$(stat -c %i "$STATE/picks.json")
+$BIN/wallpaper-colors pick 1 >/dev/null
+check 'повторный pick не переприменяет тему' \
+  eq "$(grep -c '^omarchy theme set' "$LOG" || true)" 0
+check 'повторный pick не переписывает picks.json' \
+  eq "$(stat -c %i "$STATE/picks.json")" "$pick_ino"
+
+# --- смена режима пересобирает палитру из кэша источников, без декодирования ---
+: >"$TMP/matugen.log"
+$BIN/wallpaper-colors mode light >/dev/null
+check 'смена режима не декодирует обои' \
+  bash -c '! grep -q -- "--show-source-colors" "$1"' _ "$TMP/matugen.log"
+check 'смена режима пересобирает палитру' grep -q '^color hex' "$TMP/matugen.log"
+$BIN/wallpaper-colors mode auto >/dev/null
+
+# --- замена файла по тому же пути инвалидирует кэш ---
+printf 'changed\n' >>"$CUR/bg.jpg"
+: >"$TMP/matugen.log"
+$BIN/wallpaper-colors sources >/dev/null
+check 'замена файла обоев пересобирает кэш' \
+  grep -q -- '--show-source-colors' "$TMP/matugen.log"
+
+# --- замена с сохранением mtime и размера ловится по inode ---
+cp "$CUR/bg.jpg" "$TMP/bg.same"
+touch -r "$CUR/bg.jpg" "$TMP/bg.same"
+mv -f "$TMP/bg.same" "$CUR/bg.jpg"
+: >"$TMP/matugen.log"
+$BIN/wallpaper-colors sources >/dev/null
+check 'новая inode обоев пересобирает кэш' \
+  grep -q -- '--show-source-colors' "$TMP/matugen.log"
+check 'кэш хранит ident обоев' jq -e '.ident | length > 0' "$STATE/sources.json" >/dev/null
 
 # --- палитра ---
 $BIN/wallpaper-colors pick 1 >/dev/null
@@ -59,6 +110,18 @@ check 'pick снимает off' test ! -s "$STATE/off"
 check 'colors.toml создан' test -f "$THEMES/wallpaper-glass/colors.toml"
 check 'managed.json знает тему' jq -e '."wallpaper-glass" != null' "$STATE/managed.json" >/dev/null
 check 'бэкап создан' test -n "$(find "$STATE/backups" -type f -print -quit)"
+
+# --- битый picks.json не перезаписывается молча ---
+cp "$STATE/picks.json" "$TMP/picks.ok.json"
+printf 'not json\n' >>"$STATE/picks.json"
+set +e
+$BIN/wallpaper-colors pick 0 >/dev/null 2>"$TMP/picks.err"
+rc=$?
+set -e
+check 'pick при битом picks.json падает' test "$rc" -ne 0
+check 'pick при битом picks.json сохраняет файл' grep -q 'not json' "$STATE/picks.json"
+check 'pick при битом picks.json пишет ошибку' test -s "$TMP/picks.err"
+mv "$TMP/picks.ok.json" "$STATE/picks.json"
 
 # --- ручная правка не должна теряться без бэкапа ---
 printf '# user edit\n' >>"$THEMES/wallpaper-glass/colors.toml"
@@ -109,6 +172,47 @@ $BIN/wallpaper-colors sync >/dev/null
 check 'sync повторяет применение после сбоя' cmp -s "$CUR/theme/colors.toml" "$THEMES/wallpaper-glass/colors.toml"
 check 'успешный sync очищает last-error' test ! -e "$STATE/last-error"
 
+# --- чтение панели не должно прятать ошибку неудачного apply ---
+write_omarchy_stub
+$BIN/wallpaper-colors pick 0 >/dev/null
+write_omarchy_failing_stub
+rm -f "$STATE/last-error"
+set +e
+$BIN/wallpaper-colors pick 1 >/dev/null 2>"$TMP/hidden.err"
+rc=$?
+set -e
+check 'pick при сбое apply возвращает ошибку' test "$rc" -ne 0
+check 'pick при сбое apply пишет last-error' test -s "$STATE/last-error"
+sources_json=$($BIN/wallpaper-colors sources)
+check 'sources не стирает last-error' test -s "$STATE/last-error"
+check 'sources отдаёт last_error в JSON' jq -e '(.last_error // "") | length > 0' <<<"$sources_json" >/dev/null
+check 'BarWidget показывает persistent error' grep -q 'stateError' "$ROOT/BarWidget.qml"
+check 'BarWidget следит за managed.json' grep -q 'stateDir + "/managed.json"' "$ROOT/BarWidget.qml"
+check 'BarWidget следит за last-error' grep -q 'stateDir + "/last-error"' "$ROOT/BarWidget.qml"
+check 'BarWidget следит за Plymouth' grep -q 'plymouthLogo' "$ROOT/BarWidget.qml"
+check 'BarWidget обновляет статус без переоткрытия' grep -q 'onFileChanged: root.watchStatus()' "$ROOT/BarWidget.qml"
+write_omarchy_stub
+$BIN/wallpaper-colors sync >/dev/null
+check 'успешный sync после сбоя очищает last-error' test ! -e "$STATE/last-error"
+
+# reset не должен фиксировать off/managed, если не удалось применить тему:
+# иначе следующий sync выйдет сразу на is_off и оставит старую палитру.
+$BIN/wallpaper-colors pick 1 >/dev/null
+write_omarchy_failing_stub
+set +e
+$BIN/wallpaper-colors reset >/dev/null 2>"$TMP/reset-reapply.err"
+rc=$?
+set -e
+check 'reset при сбое apply возвращает ошибку' test "$rc" -ne 0
+check 'reset при сбое apply не помечает тему off' \
+  bash -c '! grep -qxF wallpaper-glass "$1"' _ "$STATE/off"
+check 'reset при сбое apply сохраняет managed' \
+  jq -e '."wallpaper-glass" != null' "$STATE/managed.json" >/dev/null
+write_omarchy_stub
+$BIN/wallpaper-colors sync >/dev/null
+check 'reset повторяет применение после сбоя' \
+  cmp -s "$CUR/theme/colors.toml" "$THEMES/wallpaper-glass/colors.toml"
+
 # --- reset не должен терять файл, если бэкап исчез ---
 cp "$STATE/managed.json" "$TMP/managed.ok.json"
 jq '."wallpaper-glass".backup = "/nonexistent/original.toml"' \
@@ -134,6 +238,26 @@ printf 'git-theme\n' >"$CUR/theme.name"
 sources=$($BIN/wallpaper-colors sources)
 check 'git-тема помечена locked' eq "$(jq -r '.locked' <<<"$sources")" true
 check 'git-тема не перекрашена' eq "$(file "$THEMES/git-theme/colors.toml")" 'git theme'
+
+mkdir -p "$TMP/git-repo/.git"
+printf 'git theme via symlink\n' >"$TMP/git-repo/colors.toml"
+ln -s "$TMP/git-repo" "$THEMES/symlink-git"
+printf 'symlink-git\n' >"$CUR/theme.name"
+sources=$($BIN/wallpaper-colors sources)
+check 'git-тема через симлинк помечена locked' eq "$(jq -r '.locked' <<<"$sources")" true
+check 'git-тема через симлинк не перекрашена' \
+  eq "$(file "$TMP/git-repo/colors.toml")" 'git theme via symlink'
+printf 'wallpaper-glass\n' >"$CUR/theme.name"
+
+# --- unsafe имя темы из theme.name отклоняется ---
+printf '../evil\n' >"$CUR/theme.name"
+set +e
+$BIN/wallpaper-colors sources >/dev/null 2>"$TMP/theme.err"
+rc=$?
+set -e
+check 'theme.name с путём отклоняется' test "$rc" -ne 0
+check 'theme.name с путём не пишет за каталог тем' \
+  test ! -e "$HOME_DIR/.config/omarchy/evil/colors.toml"
 printf 'wallpaper-glass\n' >"$CUR/theme.name"
 
 # --- параллельные sync сериализуются state-lock ---
@@ -161,7 +285,12 @@ check 'нет xsettings pid' test ! -e "$STATE/xsettings.pid"
 check 'нет cursor-темы' test ! -e "$HOME_DIR/.local/share/icons/Omarchy-Accent"
 
 # --- штатное удаление: Omarchy не вызывает хуки, чистит сам сервис ---
+check 'Service.qml не читает обои в память' grep -q 'preload: false' "$ROOT/Service.qml"
 check 'Service.qml вызывает очистку при выгрузке' grep -q -- '--on-unload' "$ROOT/Service.qml"
+check 'Service.qml повторяет sync после сбоя' grep -q 'scheduleRetry' "$ROOT/Service.qml"
+check 'Service.qml ограничивает число повторов' grep -q 'retries >= 3' "$ROOT/Service.qml"
+check 'Service.qml не зацикливается на своём reapply' \
+  grep -q 'root.installed && !syncProc.running' "$ROOT/Service.qml"
 check 'uninstall поддерживает --on-unload' grep -q -- '--on-unload' "$BIN/uninstall"
 
 # --- интеграции с shell и Hyprland не трогаются ---
@@ -171,17 +300,15 @@ check 'shell.json не тронут' jq -e '.bar.layout.right | length == 1' "$H
 check 'hyprland.lua не изменён' eq "$(file "$HOME_DIR/.config/hypr/hyprland.lua")" 'require("default.hypr.omarchy")'
 check 'нет theme-set хука' test ! -e "$HOME_DIR/.config/omarchy/hooks/theme-set.d/wallpaper-colors"
 
-# --- сбой предпросмотра цветов не должен терять ошибку ---
+# --- старый matugen без подкоманды `color`: палитра через декодирование обоев ---
 rm -f "$STATE/sources.json"
+: >"$TMP/matugen.log"
 export MATUGEN_FAIL_COLOR=1
-set +e
-$BIN/wallpaper-colors sources >/dev/null 2>"$TMP/preview.err"
-rc=$?
-set -e
+$BIN/wallpaper-colors sources >/dev/null
 unset MATUGEN_FAIL_COLOR
-check 'сбой preview возвращает ошибку' test "$rc" -ne 0
-check 'сбой preview пишется в stderr' test -s "$TMP/preview.err"
-check 'сбой preview не оставляет кэш' test ! -f "$STATE/sources.json"
+check 'фолбэк переключается на matugen image' \
+  grep -q -- '--source-color-index' "$TMP/matugen.log"
+check 'фолбэк собирает кэш' test -f "$STATE/sources.json"
 
 # --- ошибки matugen не должны теряться ---
 write_matugen_failing_stub
@@ -191,6 +318,7 @@ $BIN/wallpaper-colors sync >/dev/null 2>"$TMP/palette.err"
 rc=$?
 set -e
 check 'сбой палитры возвращает ошибку' test "$rc" -ne 0
+check 'сбой палитры не оставляет кэш' test ! -f "$STATE/sources.json"
 check 'сбой палитры пишется в stderr' test -s "$TMP/palette.err"
 check 'сбой палитры пишется в last-error' test -s "$STATE/last-error"
 check 'временные файлы не остались' test -z "$(find "$STATE" -maxdepth 1 -name '.work.*' -print -quit)"

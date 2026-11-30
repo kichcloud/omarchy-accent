@@ -17,6 +17,12 @@ Panel {
   readonly property string bin: decodeURIComponent(String(Qt.resolvedUrl("bin/wallpaper-colors")).replace(/^file:\/\//, ""))
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
+  readonly property string stateDir: {
+    var override = String(Quickshell.env("STATE_DIR") || "")
+    return override !== "" ? override : Quickshell.env("HOME") + "/.local/state/omarchy/wallpaper-colors"
+  }
+  readonly property string plymouthLogo: String(Quickshell.env("PLYMOUTH_THEME_DIR") ||
+    "/usr/share/plymouth/themes/omarchy") + "/logo.png"
 
   property var colors: []
   property string theme: ""
@@ -25,7 +31,12 @@ Panel {
   property bool locked: false
   property bool loading: false
   property bool applying: false
+  property bool loginConfirm: false
   property string error: ""
+  // Ошибка из state/last-error: её пишет sync, а не чтение панели. Отдельное
+  // свойство, чтобы stderr Processes и persistent error не перетирали друг друга.
+  property string stateError: ""
+  property bool loginPending: false
 
   readonly property var rows: [{ index: -1, name: strings.t("default"), color: "" }].concat(
     root.colors.map(function(c, i) {
@@ -49,6 +60,43 @@ Panel {
     root.loading = !root.colors.length
     sourcesProc.running = true
   }
+
+  // Индикатор логина и последняя ошибка меняются не только при открытии панели:
+  // Apply пересобирает Plymouth, фоновый sync обновляет managed.json/last-error.
+  // Следим за этими файлами и перечитываем состояние, пока панель открыта.
+  // Небольшой дебаунс склеивает несколько событий от одной операции.
+  Timer {
+    id: statusTimer
+    interval: 300
+    repeat: false
+    onTriggered: root.refresh()
+  }
+  function watchStatus() {
+    if (root.opened) statusTimer.restart()
+  }
+
+  FileView {
+    path: root.stateDir + "/managed.json"
+    preload: false
+    watchChanges: true
+    printErrors: false
+    onFileChanged: root.watchStatus()
+  }
+  FileView {
+    path: root.stateDir + "/last-error"
+    preload: false
+    watchChanges: true
+    printErrors: false
+    onFileChanged: root.watchStatus()
+  }
+  FileView {
+    path: root.plymouthLogo
+    preload: false
+    watchChanges: true
+    printErrors: false
+    onFileChanged: root.watchStatus()
+  }
+
   function run(proc, args) {
     root.applying = true; root.error = ""
     proc.command = [root.bin].concat(args); proc.running = true
@@ -68,6 +116,30 @@ Panel {
   }
   function setMode(m) { if (!setModeProc.running && !root.locked && root.mode !== m) run(setModeProc, ["mode", m]) }
 
+  // Применение логина — редкая и тяжёлая операция: штатный вызов пересобирает
+  // initramfs. Два нажатия и плавающий терминал со стоковым UI не дают сделать
+  // это случайно. sudo не настраиваем: пароль запрашивает сама Omarchy.
+  function applyLogin() {
+    var t = String(root.theme || "")
+    if (!t || !/^[A-Za-z0-9._-]+$/.test(t) || root.locked || root.applying) return
+    if (!root.loginConfirm) {
+      root.loginConfirm = true
+      confirmTimer.restart()
+      return
+    }
+    root.loginConfirm = false
+    confirmTimer.stop()
+    var cmd = "omarchy-launch-floating-terminal-with-presentation omarchy-plymouth-set-by-theme " + Util.shellQuote(t)
+    if (root.bar && typeof root.bar.run === "function") root.bar.run(cmd)
+    else Util.execDetached(cmd)
+  }
+
+  Timer {
+    id: confirmTimer
+    interval: 5000
+    onTriggered: root.loginConfirm = false
+  }
+
   onOpenedChanged: if (opened) refresh()
 
   Process {
@@ -82,6 +154,8 @@ Panel {
           root.colors = r.colors; root.theme = r.theme; root.mode = r.mode || "auto"
           root.locked = r.locked; root.active = r.active
           root.error = ""
+          root.stateError = String(r.last_error || "")
+          root.loginPending = r.login_pending === true
         } catch (e) { root.error = strings.t("error.colors") }
       }
     }
@@ -193,14 +267,49 @@ Panel {
         }
       }
 
+      PanelSectionHeader { text: strings.t("login"); foreground: root.fg; fontFamily: root.fontFamily }
+      Rectangle {
+        width: col.width; height: Style.space(32); radius: Style.cornerRadius
+        color: root.loginConfirm ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, .14) : "transparent"
+        border.width: 1; border.color: root.fg
+        opacity: (root.locked || root.applying || !root.theme) ? .4 : 1
+        T {
+          anchors.centerIn: parent
+          width: parent.width - Style.space(16)
+          horizontalAlignment: Text.AlignHCenter
+          elide: Text.ElideRight
+          text: root.loginConfirm ? strings.t("login.confirm") : strings.t("login.apply")
+          font.pixelSize: Style.font.bodySmall; font.bold: root.loginConfirm
+        }
+        // Точка: ассеты в оверлее новее опубликованных в Plymouth/SDDM.
+        Rectangle {
+          anchors.top: parent.top; anchors.right: parent.right
+          anchors.topMargin: Style.space(4); anchors.rightMargin: Style.space(6)
+          width: Style.space(6); height: width; radius: width / 2
+          color: Commons.Color.urgent
+          visible: root.loginPending
+        }
+        MouseArea {
+          anchors.fill: parent; hoverEnabled: true
+          enabled: !root.locked && !root.applying && root.theme !== ""
+          cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+          onClicked: root.applyLogin()
+        }
+      }
+
       // Статус ниже органов управления: при его появлении панель растёт
       // вниз, а образцы и кнопки остаются на месте.
       T {
-        visible: root.loading || root.applying || root.error !== ""
+        visible: root.loading || root.applying || root.error !== "" || root.stateError !== ""
         width: parent.width; wrapMode: Text.Wrap
-        color: root.error !== "" ? Commons.Color.urgent : root.fg
-        opacity: root.error !== "" ? 1 : .6; font.pixelSize: Style.font.bodySmall
-        text: root.error !== "" ? root.error : root.applying ? strings.t("applying") : strings.t("loading")
+        color: (root.error !== "" || root.stateError !== "") ? Commons.Color.urgent : root.fg
+        opacity: (root.error !== "" || root.stateError !== "") ? 1 : .6
+        font.pixelSize: Style.font.bodySmall
+        text: {
+          if (root.error !== "") return root.error
+          if (root.stateError !== "") return root.stateError
+          return root.applying ? strings.t("applying") : strings.t("loading")
+        }
       }
     }
   }

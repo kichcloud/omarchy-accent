@@ -45,18 +45,24 @@ fi
 
 run_migrations
 
+# State-копия uninstall.sh — единственный cleanser, который переживает
+# `omarchy plugin remove`. Обновляем её до early-exit: in-place обновление кода
+# без bump версии в manifest не должно оставлять устаревшую копию.
+if ! cmp -s "$ROOT/bin/uninstall" "$STATE_DIR/uninstall.sh" 2>/dev/null; then
+  cp "$ROOT/bin/uninstall" "$STATE_DIR/uninstall.sh"
+  chmod +x "$STATE_DIR/uninstall.sh"
+fi
+
 if [[ ${1:-} == --ensure ]] && [[ $(state_get install-version) == "$VERSION" ]]; then
   exit 0
 fi
-
-cp "$ROOT/bin/uninstall" "$STATE_DIR/uninstall.sh"
-chmod +x "$STATE_DIR/uninstall.sh"
 
 # Маркер версии пишется только после успешного sync: если палитру собрать не
 # удалось, следующий запуск повторит установку целиком.
 if "$ROOT/bin/wallpaper-colors" sync; then
   printf '%s\n' "$VERSION" >"$STATE_DIR/install-version"
-  clear_error
+  # last-error очищает сам sync (и только при полном успехе), чтобы ошибка
+  # необязательных ассетов логина не терялась при установке.
 else
   log_error "install finished with errors"
   printf 'installed kich.wallpaper-colors-ru %s (palette pending)\n' "$VERSION"

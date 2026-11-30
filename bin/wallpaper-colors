@@ -8,6 +8,7 @@ source "$here/common.sh"
 state=$STATE_DIR
 cur=$CURRENT_DIR
 themes=$THEMES_DIR
+assets_bin=$here/login-assets
 picks=$state/picks.json
 off=$state/off
 modef=$state/mode
@@ -17,6 +18,34 @@ work=
 tmp=
 matugen_timeout=${MATUGEN_TIMEOUT:-20}
 theme_timeout=${OMARCHY_TIMEOUT:-180}
+# Меняйте при изменении формата кэша или генерации палитр: старые кэши
+# пересоберутся сами, без ручной чистки state.
+cache_schema=2
+
+# Заполняются prepare_sources/ensure_cache и общие для sync и sources.
+mtime=
+size=
+ident=
+src_colors=()
+sources_json=
+palettes_json=
+colors_json=
+cached_mode=
+cached_palettes=
+cached_colors=
+cached_theme=
+cached_active=
+cache_ready=0
+cache_hit=0
+idx_hint=
+m_present=0
+m_backup=
+m_hash=
+m_assets='{}'
+# Хэш colors.toml, с которого сгенерированы unlock.png/preview-unlock.png.
+# Позволяет отличить «ассеты устарели» от «ассеты просто ещё не опубликованы».
+m_asset_palette=
+managed_ready=0
 
 cleanup() {
   [[ -n ${work:-} ]] && rm -rf -- "$work"
@@ -25,9 +54,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-mkdir -p "$state" "$state/backups"
+if [[ ! -d $state/backups ]]; then
+  mkdir -p "$state" "$state/backups"
+fi
 work=$(mktemp -d "$state/.work.XXXXXX")
-touch "$off"
 [[ -f $picks ]] || printf '{}\n' >"$picks"
 [[ -f $managed ]] || printf '{}\n' >"$managed"
 
@@ -67,6 +97,11 @@ read_current() {
   exec 8>&-
 
   [[ -n $theme ]] || { fail "no active Omarchy theme"; return 1; }
+  # theme.name читается из state, но всё же используется как имя каталога:
+  # тот же guard, что и в uninstall, не даёт выйти за оверлей тем.
+  case $theme in
+    ""|.|..|*/*) fail "unsafe theme name: $theme"; return 1;;
+  esac
   [[ -n $image && -f $image ]] || { fail "no active wallpaper"; return 1; }
 
   if [[ $image == "$cur/theme/"* ]]; then
@@ -90,29 +125,139 @@ lock_and_read() {
   fi
 }
 
-from_git() { [[ ! -L $themes/$theme && -d $themes/$theme/.git ]]; }
-is_off() { grep -qxF "$theme" "$off"; }
-picked() { jq -r --arg i "$image" '.[$i] // 0' "$picks" 2>/dev/null || echo 0; }
+# Симлинк на каталог с .git — тоже git-тема: -d разрешает symlink.
+from_git() { [[ -d $themes/$theme/.git ]]; }
+# Файла off может не быть: его создаёт только reset. Так CLI не пишет на диск
+# при каждом запуске.
+is_off() { [[ -f $off ]] && grep -qxF "$theme" "$off"; }
+# Битый picks.json — ошибка, а не тихий сброс выбора для всех обоев.
+picked() {
+  local v
+  [[ -f $picks ]] || { printf '0\n'; return 0; }
+  v=$(jq -er --arg i "$image" '.[$i] // 0' "$picks") || return 1
+  printf '%s\n' "$v"
+}
 
-is_managed() { jq -e --arg t "$theme" '.[$t] != null' "$managed" >/dev/null 2>&1; }
-backup_for() { jq -r --arg t "$theme" '.[$t].backup // empty' "$managed" 2>/dev/null || true; }
-managed_hash() { jq -r --arg t "$theme" '.[$t].hash // empty' "$managed" 2>/dev/null || true; }
+# Одно чтение managed.json на команду вместо трёх jq-процессов.
+managed_load() {
+  local rec
+  local -a f=()
+  m_present=0
+  m_backup=
+  m_hash=
+  m_assets='{}'
+  m_asset_palette=
+  managed_ready=1
+  [[ -f $managed ]] || return 0
+  rec=$(jq -r --arg t "$theme" \
+    'if has($t) then "1", (.[$t].backup // ""), (.[$t].hash // ""),
+       ((.[$t].assets // {}) | tojson), (.[$t].asset_palette // "")
+     else "0", "", "", "{}", "" end' \
+    "$managed") || return 1
+  mapfile -t -n 5 f <<<"$rec"
+  m_present=${f[0]:-0}
+  m_backup=${f[1]:-}
+  m_hash=${f[2]:-}
+  m_assets=${f[3]:-'{}'}
+  m_asset_palette=${f[4]:-}
+  return 0
+}
 set_managed() {
-  local backup=$1 hash=$2 prev
+  local backup=$1 hash=$2 assets=${3:-$m_assets}
+  if (( ! managed_ready )); then managed_load || return 1; fi
   # Указатель на исходный файл не перезаписываем: новые бэкапы — это лишь
   # страховки от ручных правок, а reset/uninstall должны вернуть состояние
-  # до первой перекраски.
-  prev=$(backup_for)
-  [[ -n $prev ]] && backup=$prev
+  # до первой перекраски. $m_backup прочитан managed_load.
+  [[ -n $m_backup ]] && backup=$m_backup
   jq --arg t "$theme" --arg b "$backup" --arg h "$hash" --arg i "$image" \
-    '.[$t] = {backup:$b, hash:$h, image:$i}' "$managed" >"$work/managed.json"
+    --arg ap "$m_asset_palette" --argjson a "$assets" \
+    '.[$t] = {backup:$b, hash:$h, image:$i, assets:$a, asset_palette:$ap}' \
+    "$managed" >"$work/managed.json"
   mv -f "$work/managed.json" "$managed"
 }
 drop_managed() {
   jq --arg t "$theme" 'del(.[$t])' "$managed" >"$work/managed.json"
   mv -f "$work/managed.json" "$managed"
 }
-file_hash() { sha256sum "$1" | cut -d' ' -f1; }
+# Один процесс вместо конвейера sha256sum | cut.
+file_hash() {
+  local out
+  out=$(sha256sum -- "$1") || return 1
+  printf '%s\n' "${out%% *}"
+}
+
+asset_backup() { jq -r --arg n "$1" '.[$n].backup // ""' <<<"$m_assets"; }
+asset_hash() { jq -r --arg n "$1" '.[$n].hash // ""' <<<"$m_assets"; }
+
+restore_asset() {
+  local name=$1 backup=$2 target=$themes/$theme/$name tmp
+  if [[ -n $backup ]]; then
+    tmp=$(mktemp "$themes/$theme/.asset.XXXXXX") || return 1
+    if ! cp -f -- "$backup" "$tmp" || ! mv -f "$tmp" "$target"; then
+      rm -f -- "$tmp"
+      return 1
+    fi
+  elif [[ -f $target ]]; then
+    rm -f -- "$target" || return 1
+  fi
+}
+
+# Ассеты логина — дополнительная поверхность: без magick палитра работает как
+# раньше. При изменении палитры кладём в оверлей unlock.png и preview-unlock.png
+# и заполняем $m_assets, чтобы reset/uninstall знали, что им принадлежат файлы.
+ensure_login_assets() {
+  local name backup hash assets=$m_assets new='{}' need=0
+
+  (( ${WALLPAPER_COLORS_SKIP_LOGIN_ASSETS:-0} == 0 )) || return 0
+  if ! command -v magick >/dev/null 2>&1; then
+    check_dep magick >/dev/null 2>&1 || true
+    return 0
+  fi
+
+  for name in unlock.png preview-unlock.png; do
+    hash=$(asset_hash "$name")
+    if [[ ! -f $themes/$theme/$name || -z $hash ]] ||
+       [[ $(file_hash "$themes/$theme/$name") != "$hash" ]]; then
+      need=1
+      break
+    fi
+  done
+  # Записи от прежней версии не знают хэш палитры: перегенерируем один раз,
+  # иначе индикатор логина навсегда останется на mtime-эвристике.
+  [[ -n $m_asset_palette ]] || need=1
+  (( need )) || return 0
+
+  # Чужой или вручную правленный файл сохраняем до перезаписи: reset/uninstall
+  # должны вернуть именно его. Неизменённые файлы бэкапим повторно не нужно.
+  for name in unlock.png preview-unlock.png; do
+    backup=$(asset_backup "$name")
+    if [[ -z $backup && -f $themes/$theme/$name ]]; then
+      hash=$(asset_hash "$name")
+      if [[ -z $hash ]] || [[ $(file_hash "$themes/$theme/$name") != "$hash" ]]; then
+        backup=$(mktemp "$state/backups/$theme.${name//./_}.XXXXXX")
+        cp -f -- "$themes/$theme/$name" "$backup" || { fail "could not back up $name"; return 1; }
+      fi
+    fi
+    assets=$(jq --arg n "$name" --arg b "$backup" '.[$n].backup = $b' <<<"$assets") || return 1
+  done
+
+  "$assets_bin" "$themes/$theme/colors.toml" "$themes/$theme" || {
+    fail "could not generate login assets"
+    return 1
+  }
+
+  for name in unlock.png preview-unlock.png; do
+    hash=$(file_hash "$themes/$theme/$name") || return 1
+    backup=$(jq -r --arg n "$name" '.[$n].backup // ""' <<<"$assets") || return 1
+    new=$(jq --arg n "$name" --arg b "$backup" --arg h "$hash" \
+      '.[$n] = {backup:$b, hash:$h}' <<<"$new") || return 1
+  done
+  m_assets=$new
+  # Фиксируем палитру, из которой получены ассеты: по ней индикатор отличит
+  # «ассеты устарели» от «ассеты уже актуальны, но не опубликованы в Plymouth».
+  m_asset_palette=$(file_hash "$themes/$theme/colors.toml") || return 1
+  return 0
+}
 
 reapply() {
   OMARCHY_THEME_SKIP_BACKGROUND=1 timeout "$theme_timeout" \
@@ -120,8 +265,7 @@ reapply() {
 }
 
 applied() {
-  local target=$1
-  [[ -f $cur/theme/colors.toml ]] && [[ $(file_hash "$cur/theme/colors.toml") == "$(file_hash "$target")" ]]
+  [[ -f $cur/theme/colors.toml ]] && cmp -s "$cur/theme/colors.toml" "$1"
 }
 
 mode_for() {
@@ -133,68 +277,193 @@ mode_for() {
   jq -rRs -f "$here/mode.jq" <"$srcfile"
 }
 
-preview_colors() {
-  local srcfile=$1 mode=$2 c out dest=$work/preview
-  # Без конвейера: `return` из while в pipeline попал бы в подоболочку и
-  # ошибка matugen потерялась бы.
-  : >"$dest"
-  while IFS= read -r c; do
-    [[ -n $c ]] || continue
-    if ! out=$(timeout "$matugen_timeout" matugen color hex "$c" \
-      --dry-run --mode "$mode" --json hex 2>/dev/null); then
-      fail "matugen color preview failed"
+# Кэш привязан к самому файлу обоев: mtime и размер ловят перезапись, а
+# dev:inode — замену файла с сохранёнными mtime/размером (например, cp -p).
+image_meta() {
+  local meta
+  if ! meta=$(stat -Lc '%Y %s %d:%i' -- "$image" 2>/dev/null); then
+    fail "could not inspect the wallpaper"
+    return 1
+  fi
+  read -r mtime size ident <<<"$meta"
+}
+
+# Кэш читается одним jq-процессом: заголовок (режим, палитры, превью, источники
+# как JSON) и сами цвета по строке. Пустой вывод или неполный заголовок = кэш
+# не подходит и источники извлекаются заново.
+cache_read() {
+  local out=$work/cache.txt
+  local -a rec=()
+  [[ -f $cache ]] || return 1
+  jq -r --arg i "$image" --arg id "$ident" --argjson mt "$mtime" --argjson sz "$size" \
+    --argjson sc "$cache_schema" '
+    select(.schema == $sc and .image == $i and .ident == $id and
+           .mtime == $mt and .size == $sz
+           and (.sources | type) == "array" and (.sources | length) > 0
+           and (.palettes | length) == (.sources | length)
+           and (.colors | length) == (.sources | length))
+    | (.mode // ""), (.theme // ""), (.active | tostring),
+      (.palettes | tojson), (.colors | tojson), (.sources | tojson),
+      .sources[]
+  ' "$cache" >"$out" 2>/dev/null || return 1
+
+  mapfile -t rec <"$out"
+  (( ${#rec[@]} >= 7 )) || return 1
+  cached_mode=${rec[0]}
+  cached_theme=${rec[1]}
+  cached_active=${rec[2]}
+  cached_palettes=${rec[3]}
+  cached_colors=${rec[4]}
+  sources_json=${rec[5]}
+  printf '%s\n' "${rec[@]:6}" >"$srcfile"
+  mapfile -t src_colors <"$srcfile"
+  (( ${#src_colors[@]} > 0 )) || return 1
+  cache_hit=1
+}
+
+# Читает источники из кэша или извлекает их один раз на файл обоев.
+# $srcfile остаётся нужен mode.jq: режим auto считается по самим цветам.
+prepare_sources() {
+  image_meta || return 1
+  srcfile=$work/src
+  src_colors=()
+  sources_json=
+  cached_mode=
+  cached_palettes=
+  cached_colors=
+  cached_theme=
+  cached_active=
+  cache_hit=0
+
+  if ! cache_read; then
+    source_colors >"$srcfile" || return 1
+    mapfile -t src_colors <"$srcfile"
+    if (( ${#src_colors[@]} == 0 )); then
+      fail "matugen returned no source colors"
       return 1
     fi
-    jq -r --arg m "$mode" '.colors.primary[$m].color // empty' <<<"$out" >>"$dest" ||
-      { fail "could not parse matugen color preview"; return 1; }
-  done <"$srcfile"
-  jq -Rsc 'split("\n") | map(select(length > 0))' <"$dest"
+    sources_json=$(jq -Rsc 'split("\n") | map(select(length > 0))' <"$srcfile") || return 1
+  fi
+  return 0
+}
+
+# Один вызов matugen color на источник даёт и colors.toml, и цвет для панели:
+# палитра строится из уже извлечённого цвета, без повторного декодирования.
+build_palettes() {
+  local i c out palette preview combined use_image=0
+  : >"$work/palettes.bin"
+  : >"$work/previews.txt"
+
+  for i in "${!src_colors[@]}"; do
+    c=${src_colors[i]}
+    # Старый matugen без подкоманды `color` — откатываемся на декодирование
+    # обоев по индексу источника.
+    if (( use_image == 0 )); then
+      if ! out=$(timeout "$matugen_timeout" matugen color hex "$c" \
+        --dry-run --mode "$mode" --json hex 2>/dev/null); then
+        use_image=1
+      fi
+    fi
+    if (( use_image )); then
+      if ! out=$(timeout "$matugen_timeout" matugen image "$image" \
+        --dry-run --mode "$mode" --source-color-index "$i" --json hex 2>/dev/null); then
+        fail "matugen color generation failed"
+        return 1
+      fi
+    fi
+    # colors.jq отдаёт preview первой строкой, палитру — остальными.
+    if ! combined=$(jq -r --arg mode "$mode" -f "$here/colors.jq" <<<"$out") ||
+       [[ $combined != *$'\n'* ]]; then
+      fail "could not build the palette"
+      return 1
+    fi
+    preview=${combined%%$'\n'*}
+    palette=${combined#*$'\n'}
+    if [[ -z $preview || -z $palette ]]; then
+      fail "could not build the palette"
+      return 1
+    fi
+    printf '%s\0' "$palette" >>"$work/palettes.bin"
+    printf '%s\n' "$preview" >>"$work/previews.txt"
+  done
+
+  palettes_json=$(jq -Rsc 'split("\u0000") | map(select(length > 0))' \
+    <"$work/palettes.bin") || return 1
+  colors_json=$(jq -Rsc 'split("\n") | map(select(length > 0))' \
+    <"$work/previews.txt") || return 1
+}
+
+# Кэш палитр: при смене режима источники остаются, пересобираются только
+# палитры. Декодирование обоев происходит лишь при новом файле.
+ensure_cache() {
+  prepare_sources || return 1
+  if ! mode=$(mode_for "$srcfile"); then
+    fail "could not determine the theme mode"
+    return 1
+  fi
+
+  # cache_read уже проверил, что число палитр совпадает с числом источников.
+  if [[ -n $cached_palettes && $cached_mode == "$mode" ]]; then
+    palettes_json=$cached_palettes
+    colors_json=$cached_colors
+  else
+    build_palettes || return 1
+  fi
+  cache_ready=1
+}
+
+active_index() {
+  local idx count=${#src_colors[@]}
+  if is_off; then
+    printf '%s\n' -1
+    return 0
+  fi
+  if [[ -n $idx_hint ]]; then
+    idx=$idx_hint
+  else
+    idx=$(picked) || return 1
+  fi
+  (( idx >= 0 && idx < count )) || idx=0
+  printf '%s\n' "$idx"
 }
 
 # Вызывается только под lock_and_read: пишет кэш, который читает панель.
-write_cache() {
-  local srcfile=$1 mode=$2 colors idx count
-  if ! colors=$(preview_colors "$srcfile" "$mode"); then
-    fail "matugen color preview failed"
-    return 1
+# $1 — уже вычисленный активный индекс (sync вычисляет его раньше).
+publish_cache() {
+  local idx=${1:-}
+  [[ -n $idx ]] || idx=$(active_index) || return 1
+  # Ровно это состояние уже в кэше: не переписываем файл зря.
+  if (( cache_hit )) && [[ $cached_theme == "$theme" &&
+       $cached_mode == "$mode" && $cached_active == "$idx" ]]; then
+    return 0
   fi
-  count=$(jq 'length' <<<"$colors" 2>/dev/null || echo 0)
-  idx=$(is_off && echo -1 || picked)
-  if (( idx >= count )); then idx=0; fi
-  if ! jq -nc --arg t "$theme" --arg i "$image" --arg m "$mode" --argjson a "$idx" \
-    --argjson c "$colors" '{theme:$t,image:$i,mode:$m,active:$a,colors:$c,locked:false}' \
-    >"$work/sources.json"; then
-    fail "could not write color cache"
-    return 1
-  fi
+  jq -n --arg t "$theme" --arg i "$image" --arg id "$ident" --arg m "$mode" \
+    --argjson sc "$cache_schema" \
+    --argjson mt "$mtime" --argjson sz "$size" --argjson a "$idx" \
+    --argjson src "$sources_json" --argjson pal "$palettes_json" \
+    --argjson c "$colors_json" \
+    '{schema:$sc, theme:$t, image:$i, ident:$id, mtime:$mt, size:$sz, mode:$m, active:$a,
+      locked:false, sources:$src, palettes:$pal, colors:$c}' \
+    >"$work/sources.json" || return 1
   mv -f "$work/sources.json" "$cache"
-  cat "$cache"
 }
 
 sync_locked() {
   is_off && return 0
   from_git && return 0
-  need_tools
+  need_tools || return 1
 
-  local srcfile target mode idx palette backup newhash count prevhash
-  srcfile=$work/src
-  if ! source_colors >"$srcfile"; then
-    return 1
-  fi
-  count=$(grep -c . "$srcfile" || true)
-  if (( count == 0 )); then
-    fail "matugen returned no source colors"
-    return 1
+  if (( cache_ready == 0 )); then
+    ensure_cache || return 1
   fi
 
-  if ! mode=$(mode_for "$srcfile"); then
-    fail "could not determine the theme mode"
-    return 1
-  fi
-  idx=$(picked); (( idx >= 0 && idx < count )) || idx=0
-  if ! palette=$(timeout "$matugen_timeout" matugen image "$image" \
-    --dry-run --mode "$mode" --source-color-index "$idx" --json hex 2>/dev/null |
-    jq -r --arg mode "$mode" -f "$here/colors.jq"); then
+  local target idx palette backup prevhash before_assets newhash need_manage=0 assets_failed=0
+  managed_load || return 1
+  before_assets=$m_assets
+  newhash=$m_hash
+  idx=$(active_index)
+  (( idx >= 0 )) || idx=0
+  if ! palette=$(jq -r --argjson i "$idx" '.[$i] // empty' <<<"$palettes_json"); then
     fail "matugen palette generation failed"
     return 1
   fi
@@ -205,9 +474,9 @@ sync_locked() {
 
   target=$themes/$theme/colors.toml
   mkdir -p "$themes/$theme"
-  backup=$(backup_for)
-  if is_managed; then
-    prevhash=$(managed_hash)
+  backup=$m_backup
+  if [[ $m_present == 1 ]]; then
+    prevhash=$m_hash
     # Пользователь мог изменить сгенерированный файл: не затираем его без бэкапа.
     if [[ -f $target ]] && { [[ -z $prevhash ]] || [[ $(file_hash "$target") != "$prevhash" ]]; }; then
       backup=$(mktemp "$state/backups/$theme.XXXXXX.toml")
@@ -220,29 +489,36 @@ sync_locked() {
     backup=
   fi
 
-  tmp=$(mktemp "$themes/$theme/.colors.XXXXXX")
-  printf '%s\n' "$palette" >"$tmp"
-  if [[ -f $target ]] && [[ $(file_hash "$tmp") == "$(file_hash "$target")" ]]; then
-    rm -f "$tmp"; tmp=
-    # Палитра та же, но прошлое применение могло не дойти до current/theme.
-    if ! applied "$target"; then
-      if ! reapply; then
-        fail "could not refresh the active theme"
-        return 1
-      fi
-    fi
+  if printf '%s\n' "$palette" | cmp -s - "$target"; then
+    : # палитра не изменилась — возможно, изменились только ассеты логина
   else
+    tmp=$(mktemp "$themes/$theme/.colors.XXXXXX")
+    printf '%s\n' "$palette" >"$tmp"
     mv -f "$tmp" "$target"; tmp=
     newhash=$(file_hash "$target")
-    set_managed "$backup" "$newhash"
+    need_manage=1
+  fi
+
+  # Ассеты логина — дополнительная поверхность. Их сбой не отменяет уже
+  # записанную палитру: причина остаётся в last-error и видна в панели.
+  ensure_login_assets || assets_failed=1
+  [[ $m_assets == "$before_assets" ]] || need_manage=1
+  if (( need_manage )); then
+    set_managed "$backup" "$newhash" "$m_assets" || return 1
+  fi
+
+  # Прошлое применение могло не дойти до current/theme: повторяем и после
+  # смены палитры, и после сбоя, и при первом запуске плагина.
+  if ! applied "$target"; then
     if ! reapply; then
       fail "could not refresh the active theme"
       return 1
     fi
   fi
 
-  write_cache "$srcfile" "$mode" >/dev/null
-  clear_error
+  publish_cache "$idx" || return 1
+  # При сбое ассетов last-error не трогаем: ошибка должна дойти до панели.
+  (( assets_failed )) || clear_error
 }
 
 sync() { lock_and_read && sync_locked; }
@@ -253,29 +529,43 @@ sources_locked() {
     jq -nc --arg t "$theme" '{theme:$t,locked:true,active:-1,mode:"auto",colors:[]}'
     return 0
   fi
-  need_tools
-  if [[ -f $cache ]] && [[ $(jq -r '.image // ""' "$cache" 2>/dev/null || true) == "$image" ]] &&
-     [[ $(jq -r '.theme // ""' "$cache" 2>/dev/null || true) == "$theme" ]]; then
-    cat "$cache"
-    return 0
+  need_tools || return 1
+  ensure_cache || return 1
+  publish_cache || return 1
+  # last-error стирает только успешный sync/reset/install. Чтение панели не
+  # должно прятать ошибку, которую само не исправило: иначе сбой apply
+  # становится невидимым, а палитра в current/theme остаётся старой.
+  local last_error=
+  local -a err_lines=()
+  if [[ -f $state/last-error ]]; then
+    mapfile -t err_lines <"$state/last-error"
+    if (( ${#err_lines[@]} > 0 )); then
+      last_error=${err_lines[${#err_lines[@]}-1]}
+    fi
   fi
-
-  local srcfile mode count
-  srcfile=$work/src
-  if ! source_colors >"$srcfile"; then
-    return 1
+  # Признак «ассеты логина нужно применить заново». Главный критерий — хэш
+  # палитры, с которой ассеты сгенерированы: он ловит и смену акцента, и
+  # сорванную генерацию (файл остался прежним). mtime нужен только тогда,
+  # когда палитра та же, но ассеты ещё не опубликованы в Plymouth.
+  local login_pending=false asset=$themes/$theme/unlock.png
+  local plymouth_logo=${PLYMOUTH_THEME_DIR:-/usr/share/plymouth/themes/omarchy}/logo.png
+  local asset_palette= cur_palette= asset_mt= plymouth_mt=
+  managed_load || return 1
+  asset_palette=$m_asset_palette
+  if [[ -f $asset ]]; then
+    login_pending=true
+    if [[ -f $themes/$theme/colors.toml ]]; then
+      cur_palette=$(file_hash "$themes/$theme/colors.toml") || cur_palette=
+      # Пустой хэш — запись от старой версии плагина: остаётся только mtime.
+      if [[ -z $asset_palette || $cur_palette == "$asset_palette" ]]; then
+        asset_mt=$(stat -Lc %Y -- "$asset" 2>/dev/null || printf '0\n')
+        plymouth_mt=$(stat -Lc %Y -- "$plymouth_logo" 2>/dev/null || printf '0\n')
+        if (( plymouth_mt >= asset_mt )); then login_pending=false; fi
+      fi
+    fi
   fi
-  count=$(grep -c . "$srcfile" || true)
-  if (( count == 0 )); then
-    fail "matugen returned no source colors"
-    return 1
-  fi
-  if ! mode=$(mode_for "$srcfile"); then
-    fail "could not determine the theme mode"
-    return 1
-  fi
-  write_cache "$srcfile" "$mode"
-  clear_error
+  jq -c --arg le "$last_error" --argjson lp "$login_pending" \
+    '{theme,image,mode,active,colors,locked,last_error:$le,login_pending:$lp}' "$cache"
 }
 
 sources() { lock_and_read && sources_locked; }
@@ -284,50 +574,68 @@ pick() {
   local n=${1:-}
   [[ $n =~ ^[0-9]+$ ]] || { echo "usage: wallpaper-colors pick <index>" >&2; return 2; }
   lock_and_read || return 1
-  local max; max=$(jq -r '.colors | length' "$cache" 2>/dev/null || echo 0)
-  # Кэш мог быть удалён (reset) или устареть вместе с обоями. Пересобираем
-  # источники, иначе первый выбор цвета после сброса падает с «available 0».
-  if (( max == 0 )) || [[ $(jq -r '.image // ""' "$cache" 2>/dev/null) != "$image" ]]; then
-    need_tools
-    sources_locked >/dev/null || return 1
-    max=$(jq -r '.colors | length' "$cache" 2>/dev/null || echo 0)
+  if from_git; then
+    echo "theme is managed by git; picking is unavailable" >&2
+    return 2
   fi
+  need_tools || return 1
+  # Кэш мог быть удалён (reset) или устареть вместе с обоями. ensure_cache
+  # пересоберёт его, иначе первый выбор после сброса падал бы с «available 0».
+  ensure_cache || return 1
+  local max=${#src_colors[@]}
   (( max > 0 && n < max )) || { echo "no color with index $n (available $max)" >&2; return 2; }
 
-  grep -vxF "$theme" "$off" >"$work/off" || true
-  mv -f "$work/off" "$off"
+  # picks.json переписывается только при реальном изменении, а выбранный
+  # индекс передаётся дальше без повторного чтения файла. Имя не должно
+  # совпадать с глобальными: в bash local виден вызываемым функциям.
+  local prev_pick
+  prev_pick=$(picked) || return 1
   if [[ $n == 0 ]]; then
-    jq --arg i "$image" 'del(.[$i])' "$picks" 2>/dev/null >"$work/picks.json" ||
-      printf '{}\n' >"$work/picks.json"
-  else
-    jq --arg i "$image" --argjson n "$n" '.[$i] = $n' "$picks" 2>/dev/null >"$work/picks.json" ||
-      jq -n --arg i "$image" --argjson n "$n" '{($i): $n}' >"$work/picks.json"
+    if [[ $prev_pick != 0 ]]; then
+      jq --arg i "$image" 'del(.[$i])' "$picks" >"$work/picks.json" ||
+        { fail "could not update $picks"; return 1; }
+      mv -f "$work/picks.json" "$picks"
+    fi
+  elif [[ $prev_pick != $n ]]; then
+    jq --arg i "$image" --argjson n "$n" '.[$i] = $n' "$picks" >"$work/picks.json" ||
+      { fail "could not update $picks"; return 1; }
+    mv -f "$work/picks.json" "$picks"
   fi
-  mv -f "$work/picks.json" "$picks"
+  # Снимаем off только после успешной записи выбора: при ошибке jq тема
+  # останется в прежнем состоянии, а не потеряет и выбор, и пометку off.
+  if is_off; then
+    grep -vxF "$theme" "$off" >"$work/off" || true
+    mv -f "$work/off" "$off"
+  fi
+  idx_hint=$n
   sync_locked
 }
 
 reset() {
   lock_and_read || return 1
 
-  local managed_theme=0 backup= target=$themes/$theme/colors.toml prevhash safety
-  if is_managed; then
+  local managed_theme=0 backup= target=$themes/$theme/colors.toml prevhash safety name abackup
+  managed_load || return 1
+  if [[ $m_present == 1 ]]; then
     managed_theme=1
-    backup=$(backup_for)
-    # Проверяем бэкап до любых изменений: иначе reset оставит тему в off,
-    # не сумев вернуть исходный файл.
+    backup=$m_backup
+    # Проверяем бэкапы до любых изменений: иначе reset оставит тему в off,
+    # не сумев вернуть исходные файлы.
     if [[ -n $backup && ! -f $backup ]]; then
       fail "backup for '$theme' is missing: $backup"
       return 1
     fi
+    for name in unlock.png preview-unlock.png; do
+      abackup=$(asset_backup "$name")
+      if [[ -n $abackup && ! -f $abackup ]]; then
+        fail "backup for '$theme/$name' is missing: $abackup"
+        return 1
+      fi
+    done
   fi
 
-  grep -vxF "$theme" "$off" >"$work/off" || true
-  printf '%s\n' "$theme" >>"$work/off"
-  mv -f "$work/off" "$off"
-
   if (( managed_theme )); then
-    prevhash=$(managed_hash)
+    prevhash=$m_hash
     # reset тоже перезаписывает файл: ручную правку сохраняем перед возвратом.
     if [[ -f $target ]] && [[ $(file_hash "$target") != "$prevhash" ]]; then
       safety=$(mktemp "$state/backups/$theme.XXXXXX.toml")
@@ -343,14 +651,30 @@ reset() {
       tmp=
     elif [[ -f $target ]]; then
       rm -f "$target"
-      rmdir --ignore-fail-on-non-empty "$themes/$theme" 2>/dev/null || true
     fi
-    drop_managed
-    rm -f "$cache"
+    for name in unlock.png preview-unlock.png; do
+      restore_asset "$name" "$(asset_backup "$name")" || {
+        fail "could not restore $name"
+        return 1
+      }
+    done
+    rmdir --ignore-fail-on-non-empty "$themes/$theme" 2>/dev/null || true
+    # Сначала применяем тему, и только при успехе фиксируем сброс: иначе off
+    # заблокирует повторный sync, а current/theme останется с прежней палитрой.
     if ! reapply; then
       fail "could not refresh the active theme"
       return 1
     fi
+  fi
+
+  if ! is_off; then
+    { [[ -f $off ]] && cat -- "$off" || true; printf '%s\n' "$theme"; } >"$work/off"
+    mv -f "$work/off" "$off"
+  fi
+
+  if (( managed_theme )); then
+    drop_managed
+    rm -f "$cache"
   fi
   clear_error
 }

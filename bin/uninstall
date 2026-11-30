@@ -77,7 +77,9 @@ changed=0
 failed=0
 
 restore_theme() {
-  local theme=$1 backup=$2 target tmp
+  local theme=$1 backup=$2 assets=${3:-} target tmp name abackup
+  local -a asset_names=(unlock.png preview-unlock.png)
+  [[ -n $assets ]] || assets='{}'
   case $theme in
     ""|.|..|*/*)
       echo "uninstall: invalid theme name '$theme'" >&2
@@ -85,25 +87,46 @@ restore_theme() {
       ;;
   esac
 
-  target=$THEMES/$theme/colors.toml
-  if [[ -n $backup ]]; then
-    if [[ ! -f $backup ]]; then
-      echo "uninstall: backup for '$theme' is missing: $backup" >&2
-      return 1
-    fi
-    mkdir -p "$THEMES/$theme" || return 1
-    tmp=$(mktemp "$THEMES/$theme/.colors.XXXXXX") || return 1
-    if cp -f -- "$backup" "$tmp" && mv -f "$tmp" "$target"; then
-      return 0
-    fi
-    rm -f "$tmp"
+  # Все бэкапы проверяем до изменений: partial restore хуже, чем отказ.
+  if [[ -n $backup && ! -f $backup ]]; then
+    echo "uninstall: backup for '$theme' is missing: $backup" >&2
     return 1
   fi
+  for name in "${asset_names[@]}"; do
+    abackup=$(jq -r --arg n "$name" '.[$n].backup // ""' <<<"$assets") || return 1
+    if [[ -n $abackup && ! -f $abackup ]]; then
+      echo "uninstall: backup for '$theme/$name' is missing: $abackup" >&2
+      return 1
+    fi
+  done
 
-  if [[ -f $target ]]; then
+  target=$THEMES/$theme/colors.toml
+  if [[ -n $backup ]]; then
+    mkdir -p "$THEMES/$theme" || return 1
+    tmp=$(mktemp "$THEMES/$theme/.colors.XXXXXX") || return 1
+    if ! cp -f -- "$backup" "$tmp" || ! mv -f "$tmp" "$target"; then
+      rm -f "$tmp"
+      return 1
+    fi
+  elif [[ -f $target ]]; then
     rm -f "$target" || return 1
-    rmdir --ignore-fail-on-non-empty "$THEMES/$theme" 2>/dev/null || true
   fi
+
+  [[ -d $THEMES/$theme ]] || return 0
+  for name in "${asset_names[@]}"; do
+    abackup=$(jq -r --arg n "$name" '.[$n].backup // ""' <<<"$assets") || return 1
+    target=$THEMES/$theme/$name
+    if [[ -n $abackup ]]; then
+      tmp=$(mktemp "$THEMES/$theme/.asset.XXXXXX") || return 1
+      if ! cp -f -- "$abackup" "$tmp" || ! mv -f "$tmp" "$target"; then
+        rm -f "$tmp"
+        return 1
+      fi
+    elif [[ -f $target ]]; then
+      rm -f "$target" || return 1
+    fi
+  done
+  rmdir --ignore-fail-on-non-empty "$THEMES/$theme" 2>/dev/null || true
   return 0
 }
 
@@ -118,14 +141,15 @@ if [[ -f $STATE/managed.json ]]; then
     record_error "uninstall: managed.json is invalid"
     exit 1
   fi
-  while IFS=$'\t' read -r theme backup; do
+  while IFS=$'\t' read -r theme backup assets; do
     [[ -n $theme ]] || continue
-    if restore_theme "$theme" "$backup"; then
+    if restore_theme "$theme" "$backup" "$assets"; then
       changed=1
     else
       failed=1
     fi
-  done < <(jq -r 'to_entries[] | [.key, (.value.backup // "")] | @tsv' \
+  done < <(jq -r 'to_entries[] |
+    [.key, (.value.backup // ""), ((.value.assets // {}) | tojson)] | @tsv' \
     "$STATE/managed.json" 2>/dev/null || true)
 fi
 

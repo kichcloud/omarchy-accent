@@ -26,6 +26,19 @@ check 'schema-version записан' eq "$(file "$STATE/schema-version")" 2
 check 'install --ensure не создаёт хук' test ! -e "$HOME_DIR/.config/omarchy/hooks/theme-set.d/wallpaper-colors"
 check 'install --ensure не меняет версию' eq "$(file "$STATE/install-version")" "$(jq -r .version "$ROOT/manifest.json")"
 
+# --- in-place обновление без bump версии обновляет state-копию uninstall ---
+COPY2=$TMP/plugin-update
+mkdir -p "$COPY2"
+cp -a "$BIN" "$COPY2/bin"
+cp "$ROOT/manifest.json" "$COPY2/"
+printf '\n# newer cleanup\n' >>"$COPY2/bin/uninstall"
+"$COPY2/bin/install" --ensure >/dev/null 2>&1
+check 'install --ensure обновил uninstall.sh без смены версии' \
+  grep -q '# newer cleanup' "$STATE/uninstall.sh"
+check 'install --ensure сохранил install-version' \
+  eq "$(file "$STATE/install-version")" "$(jq -r .version "$ROOT/manifest.json")"
+cp "$ROOT/bin/uninstall" "$STATE/uninstall.sh"
+
 # --- выгрузка сервиса: очистка только при выключенном плагине ---
 # Omarchy не поддерживает хуки удаления: `omarchy plugin remove` выключает
 # плагин (сервис уничтожается) и удаляет каталог. Очистку выполняет сам

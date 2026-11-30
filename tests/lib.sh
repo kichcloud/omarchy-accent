@@ -123,26 +123,36 @@ source = {
     1: {"dark": "#aa5577", "light": "#ccbbaa"},
 }[index % 2][mode]
 
+log = os.environ.get("MATUGEN_LOG")
+if log:
+    with open(log, "a") as handle:
+        handle.write(" ".join(args) + "\n")
+
 if "--show-source-colors" in args:
     print("#112233")
     print("#445566")
-elif args and args[0] == "color":
-    print(json.dumps({"colors": {"primary": {
-        "dark": {"color": "#5577aa"}, "light": {"color": "#aabbcc"}}}}))
 else:
     tones = {str(i): {"color": "#808080"} for i in range(101)}
+    primary = source
+    if args and args[0] == "color":
+        try:
+            primary = args[args.index("hex") + 1]
+        except (ValueError, IndexError):
+            pass
     print(json.dumps({
         "palettes": {"neutral": tones, "neutral_variant": tones, "primary": tones},
         "colors": {
-            "source_color": {"dark": {"color": source}, "light": {"color": source}},
-            "primary": {"dark": {"color": source}, "light": {"color": source}},
+            "source_color": {"dark": {"color": primary}, "light": {"color": primary}},
+            "primary": {"dark": {"color": primary}, "light": {"color": primary}},
         },
     }))
 PY
   chmod +x "$STUBS/matugen"
 
   export HOME="$HOME_DIR" PATH="$STUBS:$PATH" LOG \
+         MATUGEN_LOG="$TMP/matugen.log" \
          WALLPAPER_COLORS_SKIP_TOOLS=1 \
+         WALLPAPER_COLORS_SKIP_LOGIN_ASSETS=1 \
          XDG_CONFIG_HOME="$HOME_DIR/.config" \
          XDG_STATE_HOME="$HOME_DIR/.local/state" XDG_RUNTIME_DIR="$RUNTIME"
   [[ $HOME == "$HOME_DIR" && $XDG_CONFIG_HOME == "$HOME_DIR/.config" ]] || {

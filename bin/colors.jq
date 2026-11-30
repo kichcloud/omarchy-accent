@@ -16,12 +16,17 @@ def luminance: rgb | map(if . <= 0.04045 then . / 12.92 else (. + 0.055) / 1.055
 def contrast($other): [luminance, ($other | luminance)] | sort | (.[1] + 0.05) / (.[0] + 0.05);
 
 # Поднимает светность, пока текст не станет читаемым на этом фоне (WCAG).
+# Яркость фона вычисляется один раз: раньше luminance($bg) пересчитывалась
+# на каждой итерации range() для каждого из ~16 цветов.
 def readable($bg; $ratio):
-  if contrast($bg) >= $ratio then . else
-    hsl as [$h, $s, $l] | (if ($bg | luminance) > 0.18 then -0.02 else 0.02 end) as $step
-    | first(range(1; 50) | [$h, $s, ($l + . * $step | clamp(0; 1))] | hex | select(contrast($bg) >= $ratio))
-      // (if $step < 0 then "#000000" else "#ffffff" end)
-  end;
+  ($bg | luminance) as $bl
+  | def c($cl): [$cl, $bl] | sort | (.[1] + 0.05) / (.[0] + 0.05);
+    if (luminance | c(.)) >= $ratio then . else
+      hsl as [$h, $s, $l] | (if $bl > 0.18 then -0.02 else 0.02 end) as $step
+      | first(range(1; 50) | [$h, $s, ($l + . * $step | clamp(0; 1))] | hex
+              | select((luminance | c(.)) >= $ratio))
+        // (if $step < 0 then "#000000" else "#ffffff" end)
+    end;
 
 # Поверхности строятся из оттенка обоев, а не из почти ахроматических
 # нейтральных тонов matugen 4.x: иначе тёмная тема выглядит просто чёрной.
@@ -72,4 +77,7 @@ def tinted($h; $s; $l): [$h, $s, $l] | hex;
   + $base
   + {foreground: ($base.foreground | readable($bg; 7)), dark_foreground: ($base.dark_foreground | readable($bg; 3))}
   + $ansi
-| to_entries[] | "\(.key) = \"\(.value)\""
+# Первой строкой отдаём сырой primary для образца в панели: один jq на цвет
+# вместо двух. Остальные строки — тот же colors.toml, что и раньше.
+| ($m.colors.primary[$mode].color // empty) as $raw
+| $raw, (to_entries[] | "\(.key) = \"\(.value)\"")
