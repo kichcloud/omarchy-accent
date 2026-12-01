@@ -127,6 +127,35 @@ check 'state uninstall работает без каталога плагина' 
 check 'state uninstall после удаления плагина удалил state' test ! -d "$STATE"
 check 'state uninstall вернул исходную палитру' grep -q 'original theme palette' "$THEMES/wallpaper-glass/colors.toml"
 
+# --- безопасность: каталог состояния не должен прийти из окружения ---
+"$BIN/install" >/dev/null 2>&1 || { echo "reinstall for safety test failed"; exit 1; }
+printf 'do-not-delete\n' >"$HOME_DIR/.sentinel"
+set +e
+out=$(STATE_DIR="$HOME_DIR" OMARCHY_ACCENT_STATE_DIR="$HOME_DIR" \
+  "$STATE/uninstall.sh" 2>&1)
+rc=$?
+set -e
+check 'uninstall отказывается от чужого каталога' test "$rc" -ne 0
+check 'чужой каталог не удалён' test -f "$HOME_DIR/.sentinel"
+check 'state сохранён при отказе' test -d "$STATE"
+check 'отказ виден в сообщении' grep -q 'unexpected state directory' <<<"$out"
+
+mv "$STATE/install-version" "$TMP/install-version.keep"
+set +e
+out=$("$STATE/uninstall.sh" 2>&1)
+rc=$?
+set -e
+check 'uninstall отказывается без маркера' test "$rc" -ne 0
+check 'state без маркера сохранён' test -d "$STATE"
+check 'причина записана в last-error' grep -q 'marker' "$STATE/last-error"
+mv "$TMP/install-version.keep" "$STATE/install-version"
+
+out=$(OMARCHY_ACCENT_STATE_DIR="$STATE" "$STATE/uninstall.sh" 2>&1)
+check 'свой каталог через переменную очищается' test ! -d "$STATE"
+check 'свой каталог через переменную не пишет ошибку' \
+  bash -c '! grep -qiE "refusing|marker|missing" <<<"$1"' _ "$out"
+rm -f "$HOME_DIR/.sentinel"
+
 # --- возврат к стоковой теме и пересборка логина ---
 # Бэкап от предыдущей генерации: та же палитра, но зелёный accent. Такой
 # бэкап — не оригинальная тема: при uninstall берём стоковую тему и логин.

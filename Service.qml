@@ -13,7 +13,7 @@ Item {
   readonly property string localUninstall: decodeURIComponent(String(Qt.resolvedUrl("bin/uninstall")).replace(/^file:\/\//, ""))
   readonly property string currentDir: Quickshell.env("HOME") + "/.local/state/omarchy/current"
   readonly property string stateDir: {
-    var override = String(Quickshell.env("STATE_DIR") || "")
+    var override = String(Quickshell.env("OMARCHY_ACCENT_STATE_DIR") || "")
     return override !== "" ? override : Quickshell.env("HOME") + "/.local/state/omarchy/io.github.kichcloud.omarchy-accent"
   }
   readonly property string stateUninstall: stateDir + "/uninstall.sh"

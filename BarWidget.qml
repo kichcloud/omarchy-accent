@@ -18,7 +18,7 @@ Panel {
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
   readonly property string stateDir: {
-    var override = String(Quickshell.env("STATE_DIR") || "")
+    var override = String(Quickshell.env("OMARCHY_ACCENT_STATE_DIR") || "")
     return override !== "" ? override : Quickshell.env("HOME") + "/.local/state/omarchy/io.github.kichcloud.omarchy-accent"
   }
   readonly property string plymouthLogo: String(Quickshell.env("PLYMOUTH_THEME_DIR") ||

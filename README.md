@@ -107,6 +107,11 @@ omarchy plugin remove io.github.kichcloud.omarchy-accent
 `sources.json`, `managed.json` (backup, hash, image, `assets`, `asset_palette`),
 `backups/`, `install-version`, `schema-version`, `last-error`, `missing-*`.
 
+Путь можно переопределить только переменной `OMARCHY_ACCENT_STATE_DIR`, и только
+на этот же каталог: общий `STATE_DIR` из окружения игнорируется, а при любом
+неожидаемом пути uninstall отказывается удалять что-либо. Перед удалением
+проверяется маркер `install-version`.
+
 ## Проверки
 
 ```bash

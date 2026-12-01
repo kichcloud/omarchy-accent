@@ -190,7 +190,8 @@ check 'BarWidget показывает persistent error' grep -q 'stateError' "$R
 check 'manifest id — namespaced' jq -e '.id == "io.github.kichcloud.omarchy-accent"' "$ROOT/manifest.json" >/dev/null
 check 'BarWidget moduleName обновлён' grep -q 'moduleName: "io.github.kichcloud.omarchy-accent"' "$ROOT/BarWidget.qml"
 check 'BarWidget ipcTarget обновлён' grep -q 'ipcTarget: "io.github.kichcloud.omarchy-accent"' "$ROOT/BarWidget.qml"
-check 'state каталог переименован' grep -q 'omarchy/io.github.kichcloud.omarchy-accent' "$ROOT/bin/common.sh"
+check 'state каталог переименован' \
+  grep -q 'PLUGIN_STATE_NAME=io.github.kichcloud.omarchy-accent' "$ROOT/bin/common.sh"
 check 'BarWidget следит за managed.json' grep -q 'stateDir + "/managed.json"' "$ROOT/BarWidget.qml"
 check 'BarWidget следит за last-error' grep -q 'stateDir + "/last-error"' "$ROOT/BarWidget.qml"
 check 'BarWidget следит за Plymouth' grep -q 'plymouthLogo' "$ROOT/BarWidget.qml"

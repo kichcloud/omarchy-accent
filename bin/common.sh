@@ -2,7 +2,35 @@
 # Общие примитивы плагина. Подключается через source, не запускается напрямую.
 # Публичный API: bin/install, bin/wallpaper-colors, bin/uninstall.
 
-STATE_DIR=${STATE_DIR:-$HOME/.local/state/omarchy/io.github.kichcloud.omarchy-accent}
+PLUGIN_STATE_NAME=io.github.kichcloud.omarchy-accent
+EXPECTED_STATE_DIR=$HOME/.local/state/omarchy/$PLUGIN_STATE_NAME
+# Общий STATE_DIR игнорируется намеренно: он не принадлежит плагину и может
+# быть унаследован от другой программы, в том числе указывать на $HOME.
+STATE_DIR=${OMARCHY_ACCENT_STATE_DIR:-$EXPECTED_STATE_DIR}
+
+canonical_path() {
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m -- "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+# Допускаем только собственный каталог состояния. Иначе uninstall может
+# рекурсивно удалить чужой путь, если переменную унаследовала оболочка.
+resolve_state_dir() {
+  local expected actual
+  expected=$(canonical_path "$EXPECTED_STATE_DIR") || return 1
+  actual=$(canonical_path "$STATE_DIR") || return 1
+  [[ $actual == "$expected" ]] || return 1
+  STATE_DIR=$actual
+}
+
+if ! resolve_state_dir; then
+  echo "common: refusing unexpected state directory: $STATE_DIR" >&2
+  exit 1
+fi
+
 CURRENT_DIR=$HOME/.local/state/omarchy/current
 THEMES_DIR=$HOME/.config/omarchy/themes
 

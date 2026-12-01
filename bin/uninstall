@@ -24,10 +24,35 @@ esac
 
 [[ -n ${HOME:-} ]] || { echo "uninstall: HOME is not set" >&2; exit 1; }
 
-STATE=${STATE_DIR:-$HOME/.local/state/omarchy/io.github.kichcloud.omarchy-accent}
+EXPECTED_STATE=$HOME/.local/state/omarchy/io.github.kichcloud.omarchy-accent
+# Uniq-переменная плагина: общий STATE_DIR из окружения игнорируется — он может
+# указывать на любой каталог, в том числе на $HOME.
+STATE=${OMARCHY_ACCENT_STATE_DIR:-$EXPECTED_STATE}
 CURRENT=$HOME/.local/state/omarchy/current
 THEMES=$HOME/.config/omarchy/themes
 PLUGIN_ID=io.github.kichcloud.omarchy-accent
+
+canonical_path() {
+  if command -v realpath >/dev/null 2>&1; then
+    realpath -m -- "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+state_dir_is_ours() {
+  local expected actual
+  expected=$(canonical_path "$EXPECTED_STATE") || return 1
+  actual=$(canonical_path "$STATE") || return 1
+  [[ $actual == "$expected" ]] || return 1
+  STATE=$actual
+}
+
+# Никаких изменений темы и файлов, пока путь не подтверждён.
+if ! state_dir_is_ours; then
+  echo "uninstall: refusing to clean up unexpected state directory: $STATE" >&2
+  exit 1
+fi
 
 on_unload=0
 if [[ $mode == --on-unload ]]; then
@@ -243,6 +268,14 @@ fi
 if (( failed )); then
   echo "uninstall: some theme files were not restored; state kept in $STATE" >&2
   record_error "uninstall: some theme files were not restored"
+  exit 1
+fi
+
+# Маркер принадлежности: state без install-version не создавался этим плагином
+# (или уже очищен), поэтому рекурсивное удаление запрещено.
+if [[ -d $STATE && ! -s $STATE/install-version ]]; then
+  echo "uninstall: state marker is missing; refusing to delete $STATE" >&2
+  record_error "uninstall: state marker missing; state kept"
   exit 1
 fi
 
