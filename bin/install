@@ -11,6 +11,12 @@ VERSION=$(jq -r '.version' "$ROOT/manifest.json")
 
 ensure_state
 
+# Маркер принадлежности с точным id плагина: перед rm -rf uninstall проверяет
+# содержимое, а не просто непустой install-version (тот мог остаться от чужого
+# плагина). Пишем до early-exit, чтобы обновление существующей установки тоже
+# получило маркер.
+printf '%s\n' "$PLUGIN_STATE_NAME" >"$STATE_DIR/$PLUGIN_ID_MARKER"
+
 # Миграции применяются по номеру в имени файла и запоминаются в
 # schema-version. Так новая миграция выполнится даже без смены версии плагина.
 run_migrations() {

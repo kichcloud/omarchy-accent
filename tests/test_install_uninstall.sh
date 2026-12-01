@@ -21,6 +21,8 @@ check 'нет cursor-темы' test ! -e "$HOME_DIR/.local/share/icons/Omarchy-A
 check 'нет xsettings-состояния' test ! -e "$STATE/xsettings.pid"
 check 'нет Discord/Glass-ассетов' test ! -e "$ROOT/assets"
 check 'schema-version записан' eq "$(file "$STATE/schema-version")" 2
+check 'маркер plugin-id записан' \
+  eq "$(file "$STATE/plugin-id")" 'io.github.kichcloud.omarchy-accent'
 
 "$BIN/install" --ensure >/dev/null 2>&1
 check 'install --ensure не создаёт хук' test ! -e "$HOME_DIR/.config/omarchy/hooks/theme-set.d/io.github.kichcloud.omarchy-accent"
@@ -186,5 +188,60 @@ for _ in $(seq 1 20); do
 done
 check 'uninstall запустил пересборку логина' \
   grep -q 'floating-terminal omarchy-plymouth-set-by-theme wallpaper-glass' "$LOG"
+
+# --- безопасность: ожидаемый state — симлинк на каталог другого плагина ---
+# Старый код каноникализовал и ожидаемый, и переданный пути через realpath -m,
+# после чего канонический путь становился STATE. Симлинк на чей-то state со
+# своим install-version проходил проверку, и rm -rf удалял чужой каталог.
+"$BIN/install" >/dev/null 2>&1 || { echo "reinstall for symlink test failed"; exit 1; }
+VICTIM=$HOME_DIR/.local/state/omarchy/other-plugin
+mkdir -p "$VICTIM"
+printf 'victim sentinel\n' >"$VICTIM/sentinel"
+printf '5.5.0\n' >"$VICTIM/install-version"
+printf 'io.github.kichcloud.omarchy-accent\n' >"$VICTIM/plugin-id"
+cp "$STATE/uninstall.sh" "$VICTIM/uninstall.sh"
+rm -rf "$STATE"
+ln -s "$VICTIM" "$STATE"
+set +e
+out=$(bash "$STATE/uninstall.sh" 2>&1)
+rc=$?
+set -e
+check 'uninstall отвергает симлинк на чужой state' test "$rc" -ne 0
+check 'каталог по симлинку не удалён' test -f "$VICTIM/sentinel"
+check 'отказ по симлинку виден' grep -q 'unexpected state directory' <<<"$out"
+rm -f "$STATE"
+rm -rf "$VICTIM"
+
+# --- безопасность: маркер обязан идентифицировать именно этот плагин ---
+"$BIN/install" >/dev/null 2>&1 || { echo "reinstall for marker test failed"; exit 1; }
+for component in .local state omarchy io.github.kichcloud.omarchy-accent; do
+  check "компонент $component не симлинк" test ! -L "$HOME_DIR/$component"
+done
+printf 'io.github.other.plugin\n' >"$STATE/plugin-id"
+set +e
+out=$("$STATE/uninstall.sh" 2>&1)
+rc=$?
+set -e
+check 'uninstall отвергает маркер другого плагина' test "$rc" -ne 0
+check 'state сохранён при чужом маркере' test -d "$STATE"
+check 'причина чужого маркера видна' grep -q 'does not belong' <<<"$out"
+
+# Маркер-симлинк на файл с верным содержимым тоже не принимается.
+rm -f "$STATE/plugin-id"
+printf 'io.github.kichcloud.omarchy-accent\n' >"$TMP/good-marker"
+ln -s "$TMP/good-marker" "$STATE/plugin-id"
+set +e
+out=$("$STATE/uninstall.sh" 2>&1)
+rc=$?
+set -e
+check 'uninstall отвергает маркер-симлинк' test "$rc" -ne 0
+check 'state сохранён при маркере-симлинке' test -d "$STATE"
+
+rm -f "$STATE/plugin-id"
+printf 'io.github.kichcloud.omarchy-accent\n' >"$STATE/plugin-id"
+out=$("$STATE/uninstall.sh" 2>&1)
+check 'верный маркер позволяет очистку' test ! -d "$STATE"
+check 'верный маркер не пишет отказ' \
+  bash -c '! grep -qiE "refusing|does not belong" <<<"$1"' _ "$out"
 
 report

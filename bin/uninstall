@@ -24,13 +24,10 @@ esac
 
 [[ -n ${HOME:-} ]] || { echo "uninstall: HOME is not set" >&2; exit 1; }
 
-EXPECTED_STATE=$HOME/.local/state/omarchy/io.github.kichcloud.omarchy-accent
-# Uniq-переменная плагина: общий STATE_DIR из окружения игнорируется — он может
-# указывать на любой каталог, в том числе на $HOME.
-STATE=${OMARCHY_ACCENT_STATE_DIR:-$EXPECTED_STATE}
+PLUGIN_ID=io.github.kichcloud.omarchy-accent
+PLUGIN_ID_MARKER=plugin-id
 CURRENT=$HOME/.local/state/omarchy/current
 THEMES=$HOME/.config/omarchy/themes
-PLUGIN_ID=io.github.kichcloud.omarchy-accent
 
 canonical_path() {
   if command -v realpath >/dev/null 2>&1; then
@@ -40,12 +37,34 @@ canonical_path() {
   fi
 }
 
+# Корень состояния Omarchy строим лексически из канонического HOME. Uniq-
+# переменная плагина из окружения игнорируется: общий STATE_DIR может быть
+# унаследован и указывать на любой каталог, в том числе на $HOME.
+HOME_ROOT=$(canonical_path "$HOME") || exit 1
+OMARCHY_STATE_ROOT=$HOME_ROOT/.local/state/omarchy
+EXPECTED_STATE=$OMARCHY_STATE_ROOT/$PLUGIN_ID
+STATE=${OMARCHY_ACCENT_STATE_DIR:-$EXPECTED_STATE}
+
 state_dir_is_ours() {
-  local expected actual
-  expected=$(canonical_path "$EXPECTED_STATE") || return 1
-  actual=$(canonical_path "$STATE") || return 1
-  [[ $actual == "$expected" ]] || return 1
-  STATE=$actual
+  local candidate path component
+  candidate=${OMARCHY_ACCENT_STATE_DIR:-$EXPECTED_STATE}
+  # Канонический кандидат должен совпадать именно с лексическим ожидаемым
+  # путём. Если ожидаемый путь — симлинк, realpath уведёт в его цель и
+  # совпадения не будет: чужой каталог не пройдёт проверку.
+  [[ $(canonical_path "$candidate") == "$EXPECTED_STATE" ]] || return 1
+
+  # Ни один из критических компонентов не должен быть симлинком, иначе
+  # лексический путь всё равно привёл бы к чужой директории.
+  path=$HOME_ROOT
+  for component in .local state omarchy "$PLUGIN_ID"; do
+    path=$path/$component
+    if [[ -L $path ]]; then
+      return 1
+    fi
+  done
+
+  # Очищаем строго лексический дочерний каталог под каноническим корнем.
+  STATE=$EXPECTED_STATE
 }
 
 # Никаких изменений темы и файлов, пока путь не подтверждён.
@@ -276,6 +295,21 @@ fi
 if [[ -d $STATE && ! -s $STATE/install-version ]]; then
   echo "uninstall: state marker is missing; refusing to delete $STATE" >&2
   record_error "uninstall: state marker missing; state kept"
+  exit 1
+fi
+
+# Непустой install-version мог остаться и от другого плагина. Перед rm -rf
+# требуем отдельный обычный файл с точным id этого плагина: симлинк или
+# подменённое содержимое не проходят проверку.
+plugin_marker_is_ours() {
+  local marker=$STATE/$PLUGIN_ID_MARKER
+  [[ -f $marker && ! -L $marker ]] || return 1
+  [[ $(cat "$marker" 2>/dev/null) == "$PLUGIN_ID" ]] || return 1
+}
+
+if ! plugin_marker_is_ours; then
+  echo "uninstall: state does not belong to this plugin; refusing to delete $STATE" >&2
+  record_error "uninstall: plugin-id marker missing or wrong; state kept"
   exit 1
 fi
 
