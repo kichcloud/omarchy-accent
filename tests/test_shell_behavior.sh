@@ -296,6 +296,9 @@ check 'Service.qml повторяет sync после сбоя' grep -q 'schedul
 check 'Service.qml ограничивает число повторов' grep -q 'retries >= 3' "$ROOT/Service.qml"
 check 'Service.qml не зацикливается на своём reapply' \
   grep -q 'root.installed && !syncProc.running' "$ROOT/Service.qml"
+check 'Service.qml ловит подмену симлинка обоев' grep -q 'bgStampProc' "$ROOT/Service.qml"
+check 'BarWidget.qml следит за sources.json' \
+  grep -q 'stateDir + "/sources.json"' "$ROOT/BarWidget.qml"
 check 'uninstall поддерживает --on-unload' grep -q -- '--on-unload' "$BIN/uninstall"
 
 # --- интеграции с shell и Hyprland не трогаются ---
@@ -347,11 +350,69 @@ check 'reset вернул стоковую палитру' grep -q 'stock palett
 check 'reset убрал зелёный акцент' eq "$(grep -c '#00FF00' "$THEMES/wallpaper-glass/colors.toml" || true)" 0
 check 'reset вернул стоковый unlock.png' grep -q 'stock unlock' "$THEMES/wallpaper-glass/unlock.png"
 check 'reset вернул стоковый preview-unlock.png' grep -q 'stock preview' "$THEMES/wallpaper-glass/preview-unlock.png"
-for _ in $(seq 1 20); do
-  grep -q 'floating-terminal omarchy-plymouth-set-by-theme wallpaper-glass' "$LOG" && break
-  sleep 0.05
-done
-check 'reset запустил пересборку логина' \
-  grep -q 'floating-terminal omarchy-plymouth-set-by-theme wallpaper-glass' "$LOG"
+check 'reset не запускает пересборку логина' \
+  bash -c '! grep -q "floating-terminal omarchy-plymouth-set-by-theme" "$1"' _ "$LOG"
+
+# --- безопасность: защита от симлинков в state и от унаследованных переменных ---
+rm -f "$STATE/off" "$STATE/last-error"
+printf '{}\n' >"$STATE/managed.json"
+printf '{}\n' >"$STATE/picks.json"
+printf 'wallpaper-glass\n' >"$CUR/theme.name"
+
+check 'QML не читает env-override state' \
+  bash -c '! grep -Fq "Quickshell.env(\"OMARCHY_ACCENT_STATE_DIR\")" "$1" "$2"' \
+  _ "$ROOT/Service.qml" "$ROOT/BarWidget.qml"
+check 'QML строит state из HOME' \
+  bash -c 'grep -Fq "Quickshell.env(\"HOME\") + \"/.local/state/omarchy/io.github.kichcloud.omarchy-accent\"" "$1" "$2"' \
+  _ "$ROOT/Service.qml" "$ROOT/BarWidget.qml"
+check 'таймауты неймспейсированы' grep -q 'OMARCHY_ACCENT_MATUGEN_TIMEOUT' "$BIN/wallpaper-colors"
+check 'OMARCHY_PATH без .. принимается' \
+  eq "$(OMARCHY_PATH=/tmp/share/omarchy bash -c 'source "$1"; omarchy_root' _ "$BIN/common.sh")" \
+  /tmp/share/omarchy
+check 'OMARCHY_PATH с .. отвергается' \
+  eq "$(OMARCHY_PATH=/tmp/../etc bash -c 'source "$1"; omarchy_root' _ "$BIN/common.sh")" \
+  /usr/share/omarchy
+check 'нечисловой таймаут не ломает CLI' \
+  bash -c 'OMARCHY_ACCENT_MATUGEN_TIMEOUT=abc "$1" mode >/dev/null 2>&1' _ "$BIN/wallpaper-colors"
+check 'state каталог 700' eq "$(stat -c %a "$STATE")" 700
+check 'state-файл 600' eq "$(stat -c %a "$STATE/plugin-id")" 600
+
+printf 'state-lock-target\n' >"$TMP/lock-target"
+rm -f "$STATE/lock"; ln -s "$TMP/lock-target" "$STATE/lock"
+set +e
+$BIN/wallpaper-colors sources >/dev/null 2>&1
+rc=$?
+set -e
+check 'CLI отвергает lock-симлинк' test "$rc" -ne 0
+check 'цель lock-симлинка не урезана' grep -q 'state-lock-target' "$TMP/lock-target"
+rm -f "$STATE/lock"
+
+rm -f "$STATE/picks.json"; ln -s "$TMP/absent-picks" "$STATE/picks.json"
+set +e
+$BIN/wallpaper-colors sources >/dev/null 2>&1
+rc=$?
+set -e
+check 'инициализация picks отвергает симлинк' test "$rc" -ne 0
+check 'цель симлинка не создана' test ! -e "$TMP/absent-picks"
+rm -f "$STATE/picks.json"
+
+printf 'error-sentinel\n' >"$TMP/error-target"
+rm -f "$STATE/last-error"; ln -s "$TMP/error-target" "$STATE/last-error"
+write_omarchy_failing_stub
+set +e
+$BIN/wallpaper-colors pick 1 >/dev/null 2>&1
+rc=$?
+set -e
+write_omarchy_stub
+check 'симлинк last-error не тирает цель' grep -q 'error-sentinel' "$TMP/error-target"
+rm -f "$STATE/last-error"
+
+printf 'bad theme\n' >"$CUR/theme.name"
+set +e
+$BIN/wallpaper-colors sources >/dev/null 2>&1
+rc=$?
+set -e
+check 'имя темы с пробелом отвергается' test "$rc" -ne 0
+printf 'wallpaper-glass\n' >"$CUR/theme.name"
 
 report

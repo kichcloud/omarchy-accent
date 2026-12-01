@@ -17,10 +17,9 @@ Panel {
   readonly property string bin: decodeURIComponent(String(Qt.resolvedUrl("bin/wallpaper-colors")).replace(/^file:\/\//, ""))
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
-  readonly property string stateDir: {
-    var override = String(Quickshell.env("OMARCHY_ACCENT_STATE_DIR") || "")
-    return override !== "" ? override : Quickshell.env("HOME") + "/.local/state/omarchy/io.github.kichcloud.omarchy-accent"
-  }
+  // Как и в Service.qml, путь строится только из HOME: env-переопределение
+  // не читается, чтобы вотчеры не следили за непроверенным каталогом.
+  readonly property string stateDir: Quickshell.env("HOME") + "/.local/state/omarchy/io.github.kichcloud.omarchy-accent"
   readonly property string plymouthLogo: String(Quickshell.env("PLYMOUTH_THEME_DIR") ||
     "/usr/share/plymouth/themes/omarchy") + "/logo.png"
 
@@ -84,6 +83,15 @@ Panel {
   }
   FileView {
     path: root.stateDir + "/last-error"
+    preload: false
+    watchChanges: true
+    printErrors: false
+    onFileChanged: root.watchStatus()
+  }
+  // Фоновая смена обоев пересобирает кэш в sources.json — без этого вотчера
+  // образцы и выбранный кружок обновлялись бы только при повторном открытии.
+  FileView {
+    path: root.stateDir + "/sources.json"
     preload: false
     watchChanges: true
     printErrors: false

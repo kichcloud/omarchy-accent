@@ -15,7 +15,7 @@ ensure_state
 # содержимое, а не просто непустой install-version (тот мог остаться от чужого
 # плагина). Пишем до early-exit, чтобы обновление существующей установки тоже
 # получило маркер.
-printf '%s\n' "$PLUGIN_STATE_NAME" >"$STATE_DIR/$PLUGIN_ID_MARKER"
+printf '%s\n' "$PLUGIN_STATE_NAME" | state_write "$STATE_DIR/$PLUGIN_ID_MARKER"
 
 # Миграции применяются по номеру в имени файла и запоминаются в
 # schema-version. Так новая миграция выполнится даже без смены версии плагина.
@@ -31,7 +31,7 @@ run_migrations() {
     (( 10#$number > schema )) || continue
     bash "$file"
     schema=$((10#$number))
-    printf '%s\n' "$schema" >"$STATE_DIR/schema-version"
+    printf '%s\n' "$schema" | state_write "$STATE_DIR/schema-version"
   done
 }
 
@@ -43,7 +43,12 @@ fi
 
 # Второй параллельный install просто выходит: первому всё равно принадлежит
 # запись version и uninstall.sh.
-exec 7>"$STATE_DIR/install.lock"
+ensure_state_file "$STATE_DIR/install.lock" || {
+  echo "install: unsafe install.lock in state" >&2
+  exit 1
+}
+# `<>` не усекает файл: гонка с подменой симлинка не испортит цель.
+exec 7<>"$STATE_DIR/install.lock"
 if ! flock -n 7; then
   echo "install: another install is already running" >&2
   exit 0
@@ -55,7 +60,7 @@ run_migrations
 # `omarchy plugin remove`. Обновляем её до early-exit: in-place обновление кода
 # без bump версии в manifest не должно оставлять устаревшую копию.
 if ! cmp -s "$ROOT/bin/uninstall" "$STATE_DIR/uninstall.sh" 2>/dev/null; then
-  cp "$ROOT/bin/uninstall" "$STATE_DIR/uninstall.sh"
+  state_write "$STATE_DIR/uninstall.sh" <"$ROOT/bin/uninstall"
   chmod +x "$STATE_DIR/uninstall.sh"
 fi
 
@@ -66,7 +71,7 @@ fi
 # Маркер версии пишется только после успешного sync: если палитру собрать не
 # удалось, следующий запуск повторит установку целиком.
 if "$ROOT/bin/wallpaper-colors" sync; then
-  printf '%s\n' "$VERSION" >"$STATE_DIR/install-version"
+  printf '%s\n' "$VERSION" | state_write "$STATE_DIR/install-version"
   # last-error очищает сам sync (и только при полном успехе), чтобы ошибка
   # необязательных ассетов логина не терялась при установке.
 else

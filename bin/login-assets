@@ -38,6 +38,11 @@ bg=$(read_color background)
 fg=$(read_color foreground)
 
 omarchy_path=${OMARCHY_PATH:-/usr/share/omarchy}
+# Унаследованный путь принимаем только если он абсолютный и без `..`.
+case $omarchy_path in
+  /*) [[ $omarchy_path != *".."* ]] || omarchy_path=/usr/share/omarchy ;;
+  *) omarchy_path=/usr/share/omarchy ;;
+esac
 source_dir=$omarchy_path/default/plymouth
 source_logo=$source_dir/logo.png
 [[ -f $source_logo ]] || {
@@ -66,8 +71,9 @@ logo_w=$(magick identify -format '%w' "$stage/unlock.png")
 logo_h=$(magick identify -format '%h' "$stage/unlock.png")
 entry_w=$(magick identify -format '%w' "$stage/entry.png")
 entry_h=$(magick identify -format '%h' "$stage/entry.png")
-lock_h=$(awk "BEGIN{print int($entry_h * 0.8)}")
-lock_w=$(awk "BEGIN{print int(84 * $lock_h / 96)}")
+# Передаём числа через -v, а не интерполируем в текст awk-программы.
+lock_h=$(awk -v h="$entry_h" 'BEGIN{print int(h * 0.8)}')
+lock_w=$(awk -v h="$lock_h" 'BEGIN{print int(84 * h / 96)}')
 
 logo_x=$(( (canvas_w - logo_w) / 2 ))
 logo_y=$(( (canvas_h - logo_h) / 2 ))

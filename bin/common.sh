@@ -51,9 +51,79 @@ fi
 CURRENT_DIR=$HOME/.local/state/omarchy/current
 THEMES_DIR=$HOME/.config/omarchy/themes
 
-ensure_state() { mkdir -p "$STATE_DIR"; }
+ensure_state() { mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"; }
 
 state_get() { cat "$STATE_DIR/$1" 2>/dev/null || true; }
+
+# State-файлы никогда не открываем на запись через симлинк: `>` и `>>`
+# разыменовывают цель и могут урезать чужой файл. Все записи идут через
+# временный файл рядом с целью + mv: mv заменяет сам путь, а не идёт по ссылке.
+state_reject_symlink() {
+  [[ -L $1 ]] || return 0
+  echo "common: refusing symlinked state file: $1" >&2
+  return 1
+}
+
+state_write() {
+  local path=$1 tmp
+  state_reject_symlink "$path" || return 1
+  tmp=$(mktemp "${path}.XXXXXX") || return 1
+  if ! cat >"$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  if ! mv -f -- "$tmp" "$path"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  chmod 600 -- "$path" 2>/dev/null || true
+}
+
+state_append() {
+  local path=$1 line=$2 tmp
+  state_reject_symlink "$path" || return 1
+  tmp=$(mktemp "${path}.XXXXXX") || return 1
+  if ! { [[ -f $path ]] && cat -- "$path"; printf '%s\n' "$line"; } >"$tmp"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  if ! mv -f -- "$tmp" "$path"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  chmod 600 -- "$path" 2>/dev/null || true
+}
+
+# Готовит lock-файл как обычный файл. Вызывающий открывает его через `<>`
+# (без усечения): даже если между проверкой и открытием подменят симлинк,
+# содержимое цели не пострадает.
+ensure_state_file() {
+  local path=$1 tmp
+  if [[ ! -e $path && ! -L $path ]]; then
+    tmp=$(mktemp "${path}.XXXXXX") || return 1
+    if ! mv -f -- "$tmp" "$path"; then
+      rm -f -- "$tmp"
+      return 1
+    fi
+  fi
+  [[ -f $path && ! -L $path ]]
+}
+
+# Имя темы используется как имя каталога и как аргумент внешних команд.
+valid_theme_name() {
+  [[ -n $1 && $1 =~ ^[A-Za-z0-9._-]+$ && $1 != . && $1 != .. ]]
+}
+
+# OMARCHY_PATH — стандартная переменная Omarchy, но унаследовать можно что
+# угодно. Принимаем только абсолютный путь без `..`, иначе стоковый root.
+omarchy_root() {
+  local p=${OMARCHY_PATH:-/usr/share/omarchy}
+  case $p in
+    /*) [[ $p != *".."* ]] || p=/usr/share/omarchy ;;
+    *) p=/usr/share/omarchy ;;
+  esac
+  printf '%s\n' "$p"
+}
 
 # Уведомление об отсутствующей зависимости показываем один раз на установку.
 check_dep() {
@@ -62,7 +132,7 @@ check_dep() {
   ensure_state
   marker=$STATE_DIR/missing-$cmd
   [[ -e $marker ]] && return 1
-  touch "$marker" 2>/dev/null || true
+  ensure_state_file "$marker" || true
   if command -v omarchy-notification-send >/dev/null; then
     omarchy-notification-send -u critical "Omarchy Accent: missing dependency" \
       "Install '$cmd' to enable Omarchy Accent" >/dev/null 2>&1 || true
@@ -78,7 +148,7 @@ require_deps() {
 
 log_error() {
   ensure_state
-  printf '%s %s\n' "$(date -Is)" "$*" >>"$STATE_DIR/last-error"
+  state_append "$STATE_DIR/last-error" "$(date -Is) $*" || true
 }
 
 clear_error() { rm -f "$STATE_DIR/last-error"; }

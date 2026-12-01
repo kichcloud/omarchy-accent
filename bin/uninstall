@@ -37,6 +37,34 @@ canonical_path() {
   fi
 }
 
+# Копии примитивов из common.sh: uninstall живёт в state и не может читать
+# каталог плагина, поэтому не source-ит общие функции.
+check_symlink() { [[ -L $1 ]] && return 1; return 0; }
+
+ensure_state_file() {
+  local path=$1 tmp
+  if [[ ! -e $path && ! -L $path ]]; then
+    tmp=$(mktemp "${path}.XXXXXX") || return 1
+    if ! mv -f -- "$tmp" "$path"; then rm -f -- "$tmp"; return 1; fi
+  fi
+  [[ -f $path && ! -L $path ]]
+}
+
+state_append() {
+  local path=$1 line=$2 tmp
+  check_symlink "$path" || return 1
+  tmp=$(mktemp "${path}.XXXXXX") || return 1
+  if ! { [[ -f $path ]] && cat -- "$path"; printf '%s\n' "$line"; } >"$tmp"; then
+    rm -f -- "$tmp"; return 1
+  fi
+  if ! mv -f -- "$tmp" "$path"; then rm -f -- "$tmp"; return 1; fi
+  chmod 600 -- "$path" 2>/dev/null || true
+}
+
+valid_theme_name() {
+  [[ -n $1 && $1 =~ ^[A-Za-z0-9._-]+$ && $1 != . && $1 != .. ]]
+}
+
 # Корень состояния Omarchy строим лексически из канонического HOME. Uniq-
 # переменная плагина из окружения игнорируется: общий STATE_DIR может быть
 # унаследован и указывать на любой каталог, в том числе на $HOME.
@@ -82,7 +110,7 @@ fi
 
 record_error() {
   [[ -d $STATE ]] || return 0
-  printf '%s %s\n' "$(date -Is)" "$*" >>"$STATE/last-error" 2>/dev/null || true
+  state_append "$STATE/last-error" "$(date -Is) $*" || true
 }
 
 # managed.json хранит абсолютные пути. Если state перенесли при смене id
@@ -98,7 +126,12 @@ resolve_backup() {
 }
 
 stock_theme_dir() {
-  printf '%s\n' "${OMARCHY_PATH:-/usr/share/omarchy}/themes/$1"
+  local p=${OMARCHY_PATH:-/usr/share/omarchy}
+  case $p in
+    /*) [[ $p != *".."* ]] || p=/usr/share/omarchy ;;
+    *) p=/usr/share/omarchy ;;
+  esac
+  printf '%s\n' "$p/themes/$1"
 }
 
 # Бэкап может быть не оригинальной темой: ранние версии плагина писали
@@ -117,7 +150,7 @@ plugin_palette_backup() {
 # штатный плавающий терминал, где Omarchy запросит пароль у пользователя.
 rebuild_login() {
   local theme=$1
-  [[ $theme =~ ^[A-Za-z0-9._-]+$ ]] || return 1
+  valid_theme_name "$theme" || return 1
   if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then
     # Лаунчер живёт, пока команда в терминале не завершится (в том числе пока
     # ждёт подтверждения прав). Не блокируем выгрузку сервиса и очистку state.
@@ -157,7 +190,12 @@ if (( on_unload )) && plugin_enabled; then
 fi
 
 if command -v flock >/dev/null 2>&1; then
-  exec 9>"$STATE/lock"
+  if ! ensure_state_file "$STATE/lock"; then
+    echo "uninstall: unsafe lock file in state" >&2
+    exit 1
+  fi
+  # `<>` не усекает файл: подмена симлинка не испортит цель.
+  exec 9<>"$STATE/lock"
   if ! flock -w 30 9; then
     echo "uninstall: state is busy; try again later" >&2
     record_error "uninstall: state is busy"
@@ -173,12 +211,13 @@ restore_theme() {
   local -a asset_names=(unlock.png preview-unlock.png)
   [[ -n $assets ]] || assets='{}'
   backup=$(resolve_backup "$backup")
-  case $theme in
-    ""|.|..|*/*)
-      echo "uninstall: invalid theme name '$theme'" >&2
-      return 1
-      ;;
-  esac
+  # Единый guard с wallpaper-colors: только безопасные символы, без `.`/`..`.
+  # Иначе ключ managed.json с пробелом, переводом строки или ведущим `-`
+  # попал бы в mkdir -p и вызов omarchy theme set.
+  valid_theme_name "$theme" || {
+    echo "uninstall: invalid theme name '$theme'" >&2
+    return 1
+  }
 
   stock=$(stock_theme_dir "$theme")
   target=$THEMES/$theme/colors.toml
@@ -274,7 +313,7 @@ fi
 
 if (( changed )); then
   theme=$(cat "$CURRENT/theme.name" 2>/dev/null || true)
-  if [[ -n $theme ]]; then
+  if [[ -n $theme ]] && valid_theme_name "$theme"; then
     OMARCHY_THEME_SKIP_BACKGROUND=1 omarchy theme set "$theme" >/dev/null 2>&1 ||
       echo "uninstall: could not re-apply the active theme; run 'omarchy theme set $theme'" >&2
     # Стоковая theme set не трогает Plymouth/SDDM: пересобираем логин из

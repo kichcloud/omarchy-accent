@@ -244,4 +244,38 @@ check 'верный маркер позволяет очистку' test ! -d "$
 check 'верный маркер не пишет отказ' \
   bash -c '! grep -qiE "refusing|does not belong" <<<"$1"' _ "$out"
 
+# --- безопасность: симлинки внутри state и валидация имени темы ---
+"$BIN/install" >/dev/null 2>&1 || { echo "reinstall for state-symlink test failed"; exit 1; }
+printf 'uninstall-lock-target\n' >"$TMP/uninstall-lock-target"
+rm -f "$STATE/lock"; ln -s "$TMP/uninstall-lock-target" "$STATE/lock"
+set +e
+out=$(bash "$STATE/uninstall.sh" 2>&1)
+rc=$?
+set -e
+check 'uninstall отвергает lock-симлинк' test "$rc" -ne 0
+check 'цель lock-симлинка не урезана' grep -q 'uninstall-lock-target' "$TMP/uninstall-lock-target"
+rm -f "$STATE/lock"
+
+printf 'uninstall-error-sentinel\n' >"$TMP/uninstall-error-sentinel"
+rm -f "$STATE/last-error"; ln -s "$TMP/uninstall-error-sentinel" "$STATE/last-error"
+mv "$STATE/install-version" "$TMP/iv.keep"
+set +e
+out=$(bash "$STATE/uninstall.sh" 2>&1)
+rc=$?
+set -e
+check 'uninstall отказывается без маркера' test "$rc" -ne 0
+check 'цель last-error при отказе не урезана' grep -q 'uninstall-error-sentinel' "$TMP/uninstall-error-sentinel"
+mv "$TMP/iv.keep" "$STATE/install-version"
+rm -f "$STATE/last-error"
+
+jq -n '{"bad theme": {backup:"", hash:"", image:"", assets:{}, asset_palette:""}}' \
+  >"$STATE/managed.json"
+set +e
+out=$(bash "$STATE/uninstall.sh" 2>&1)
+rc=$?
+set -e
+check 'uninstall отвергает имя темы с пробелом' test "$rc" -ne 0
+check 'отказ по имени темы виден' grep -q 'invalid theme name' <<<"$out"
+printf '{}\n' >"$STATE/managed.json"
+
 report

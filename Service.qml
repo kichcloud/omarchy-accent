@@ -12,10 +12,11 @@ Item {
   readonly property string installBin: decodeURIComponent(String(Qt.resolvedUrl("bin/install")).replace(/^file:\/\//, ""))
   readonly property string localUninstall: decodeURIComponent(String(Qt.resolvedUrl("bin/uninstall")).replace(/^file:\/\//, ""))
   readonly property string currentDir: Quickshell.env("HOME") + "/.local/state/omarchy/current"
-  readonly property string stateDir: {
-    var override = String(Quickshell.env("OMARCHY_ACCENT_STATE_DIR") || "")
-    return override !== "" ? override : Quickshell.env("HOME") + "/.local/state/omarchy/io.github.kichcloud.omarchy-accent"
-  }
+  // Путь вычисляется только из HOME — ровно так же, как в common.sh.
+  // OMARCHY_ACCENT_STATE_DIR намеренно не читается: QML не может проверить
+  // его, а onDestruction запускает uninstall.sh именно отсюда. Подсунутый
+  // через env путь привёл бы к выполнению чужого uninstall.sh.
+  readonly property string stateDir: Quickshell.env("HOME") + "/.local/state/omarchy/io.github.kichcloud.omarchy-accent"
   readonly property string stateUninstall: stateDir + "/uninstall.sh"
 
   property bool installed: false
@@ -98,11 +99,11 @@ Item {
   }
 
   // Omarchy не шлёт отдельного события смены обоев. FileView следит за
-  // theme.name и ссылкой background: Quickshell дополнительно слушает
-  // родительский каталог, поэтому atomic replace ссылки тоже виден.
-  // preload: false важен — иначе FileView читает содержимое ссылки, то есть
-  // весь файл обоев (до десятков мегабайт) в память shell. Нам нужен только
-  // сигнал: сам палитровый скрипт заново читает тему и обои.
+  // theme.name и за background (правки файла «на месте»). Замену самой
+  // симлинка через ln -nsf Quickshell не видит — её ловит опрос отпечатка
+  // ниже. preload: false важен — иначе FileView читает содержимое ссылки,
+  // то есть весь файл обоев (до десятков мегабайт) в память shell. Нам нужен
+  // только сигнал: сам палитровый скрипт заново читает тему и обои.
   FileView {
     path: root.currentDir + "/theme.name"
     preload: false
@@ -121,5 +122,47 @@ Item {
     watchChanges: true
     printErrors: false
     onFileChanged: if (root.installed) root.sync()
+  }
+
+  // FileView за симлинком следит за разрешённым файлом, а не за самой ссылкой:
+  // `omarchy-theme-bg-set` (в том числе из Wallpaper Carousel) меняет обои
+  // через `ln -nsf`, и это событие Quickshell не видит. Поэтому дополнительно
+  // сравниваем отпечаток цели: mtime, размер и dev:inode ловят и подмену
+  // симлинка, и перезапись того же файла. Проверка дешёвая — sync по кэшу не
+  // декодирует обои заново.
+  property string bgStamp: ""
+  property bool bgStampReady: false
+
+  function checkBackground() {
+    if (!root.installed || bgStampProc.running) return
+    bgStampProc.running = true
+  }
+
+  Process {
+    id: bgStampProc
+    command: ["bash", "-c", "stat -Lc '%Y %s %d:%i' -- \"$1\" 2>/dev/null || true",
+      "omarchy-accent-bg-check", root.currentDir + "/background"]
+    stdout: StdioCollector {
+      waitForEnd: true
+      onStreamFinished: {
+        var stamp = String(text || "").trim()
+        if (!root.bgStampReady) {
+          root.bgStamp = stamp
+          root.bgStampReady = true
+          return
+        }
+        if (stamp !== "" && stamp !== root.bgStamp) {
+          root.bgStamp = stamp
+          root.sync()
+        }
+      }
+    }
+  }
+
+  Timer {
+    interval: 2000
+    repeat: true
+    running: root.installed
+    onTriggered: root.checkBackground()
   }
 }

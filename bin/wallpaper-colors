@@ -16,8 +16,12 @@ managed=$state/managed.json
 cache=$state/sources.json
 work=
 tmp=
-matugen_timeout=${MATUGEN_TIMEOUT:-20}
-theme_timeout=${OMARCHY_TIMEOUT:-180}
+# Таймауты — настройки этого плагина: неймспейс и числовая проверка не дают
+# унаследованной переменной выключить защиту от зависшей внешней команды.
+matugen_timeout=${OMARCHY_ACCENT_MATUGEN_TIMEOUT:-20}
+[[ $matugen_timeout =~ ^[0-9]+$ ]] || matugen_timeout=20
+theme_timeout=${OMARCHY_ACCENT_THEME_TIMEOUT:-180}
+[[ $theme_timeout =~ ^[0-9]+$ ]] || theme_timeout=180
 # Меняйте при изменении формата кэша или генерации палитр: старые кэши
 # пересоберутся сами, без ручной чистки state.
 cache_schema=2
@@ -58,8 +62,8 @@ if [[ ! -d $state/backups ]]; then
   mkdir -p "$state" "$state/backups"
 fi
 work=$(mktemp -d "$state/.work.XXXXXX")
-[[ -f $picks ]] || printf '{}\n' >"$picks"
-[[ -f $managed ]] || printf '{}\n' >"$managed"
+[[ -f $picks ]] || printf '{}\n' | state_write "$picks"
+[[ -f $managed ]] || printf '{}\n' | state_write "$managed"
 
 fail() {
   log_error "$*"
@@ -86,7 +90,9 @@ source_colors() {
 
 # Оба значения читаются под блокировкой, общей с omarchy theme set.
 read_current() {
-  exec 8>"${XDG_RUNTIME_DIR:-/tmp}/omarchy-theme-set.lock"
+  # `<>` не усекает общий lock-файл: flock использует только сам fd, а не
+  # содержимое, поэтому усечение не нужно и опасно при подмене симлинка.
+  exec 8<>"${XDG_RUNTIME_DIR:-/tmp}/omarchy-theme-set.lock"
   if ! flock -w 30 8; then
     exec 8>&-
     fail "timed out waiting for omarchy theme set"
@@ -99,14 +105,12 @@ read_current() {
   [[ -n $theme ]] || { fail "no active Omarchy theme"; return 1; }
   # theme.name читается из state, но всё же используется как имя каталога:
   # тот же guard, что и в uninstall, не даёт выйти за оверлей тем.
-  case $theme in
-    ""|.|..|*/*) fail "unsafe theme name: $theme"; return 1;;
-  esac
+  valid_theme_name "$theme" || { fail "unsafe theme name: $theme"; return 1; }
   [[ -n $image && -f $image ]] || { fail "no active wallpaper"; return 1; }
 
   if [[ $image == "$cur/theme/"* ]]; then
     local root
-    for root in "$themes" "${OMARCHY_PATH:-/usr/share/omarchy}/themes"; do
+    for root in "$themes" "$(omarchy_root)/themes"; do
       [[ -f $root/$theme/${image#"$cur/theme/"} ]] && { image=$root/$theme/${image#"$cur/theme/"}; break; }
     done
   fi
@@ -114,7 +118,8 @@ read_current() {
 
 # Держит state-lock до конца команды: все записи состояния сериализованы.
 lock_and_read() {
-  exec 9>"$state/lock"
+  ensure_state_file "$state/lock" || { fail "unsafe lock file in state"; return 1; }
+  exec 9<>"$state/lock"
   if ! flock -w 30 9; then
     fail "timed out waiting for the plugin state lock"
     return 1
@@ -201,7 +206,7 @@ resolve_backup() {
 }
 
 stock_theme_dir() {
-  printf '%s\n' "${OMARCHY_PATH:-/usr/share/omarchy}/themes/$1"
+  printf '%s\n' "$(omarchy_root)/themes/$1"
 }
 
 # См. комментарий в bin/uninstall: бэкап, совпадающий с текущей палитрой везде,
@@ -212,24 +217,6 @@ plugin_palette_backup() {
   [[ -f $backup && -f $current ]] || return 1
   diff -q <(grep -v '^[[:space:]]*accent[[:space:]]*=' "$backup") \
           <(grep -v '^[[:space:]]*accent[[:space:]]*=' "$current") >/dev/null 2>&1
-}
-
-rebuild_login() {
-  local name=$1
-  [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || return 1
-  if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then
-    # Лаунчер ждёт завершения команды в терминале (в том числе подтверждения
-    # прав) — не держим из-за него вызов панели.
-    omarchy-launch-floating-terminal-with-presentation \
-      omarchy-plymouth-set-by-theme "$name" </dev/null >/dev/null 2>&1 &
-    return 0
-  fi
-  if command -v omarchy-notification-send >/dev/null 2>&1; then
-    omarchy-notification-send -u normal "Omarchy Accent" \
-      "Экран логина нужно пересобрать: omarchy plymouth set-by-theme $name" \
-      >/dev/null 2>&1 || true
-  fi
-  return 1
 }
 
 asset_hash() { jq -r --arg n "$1" '.[$n].hash // ""' <<<"$m_assets"; }
@@ -728,7 +715,9 @@ reset() {
       fail "could not refresh the active theme"
       return 1
     fi
-    rebuild_login "$theme" || fail "could not start login theme rebuild; run 'omarchy plymouth set-by-theme $theme'"
+    # Пересборку логина запускает только явная кнопка «Применить акцент» и
+    # uninstall: «Тема по умолчанию» возвращает стоковые ассеты в оверлей,
+    # но не трогает Plymouth/SDDM без подтверждения пользователя.
   fi
 
   if ! is_off; then
