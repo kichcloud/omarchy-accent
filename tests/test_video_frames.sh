@@ -98,6 +98,22 @@ check 'фолбэку matugen передан кадр, а не пустой пу
 unset MATUGEN_FAIL_COLOR
 rm -f "$STATE/mode"
 
+# --- рабочий matugen color при кэше источников не требует конвертера ---
+ln -nsf "$VIDEO" "$CUR/background"
+rm -f "$STATE/sources.json" "$STATE/mode" "$STATE/frames"/*.png
+$BIN/wallpaper-colors sources >/dev/null
+rm -f "$STATE/frames"/*.png
+cat >"$STUBS/ffmpegthumbnailer" <<'SH'
+#!/bin/sh
+exit 1
+SH
+chmod +x "$STUBS/ffmpegthumbnailer"
+rc=0
+$BIN/wallpaper-colors mode dark >/dev/null 2>&1 || rc=$?
+check 'смена режима не требует кадр при рабочем matugen color' eq "$rc" 0
+rm -f "$STATE/mode"
+write_thumb_stub
+
 # --- отсутствие конвертера: понятная ошибка без спама в last-error ---
 ln -nsf "$VIDEO" "$CUR/background"
 rm -f "$STATE/sources.json" "$STATE/last-error" "$STATE/frames"/*.png

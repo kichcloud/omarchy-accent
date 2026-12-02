@@ -459,10 +459,6 @@ prepare_sources() {
 # палитра строится из уже извлечённого цвета, без повторного декодирования.
 build_palettes() {
   local i c out palette preview combined use_image=0
-  # Палитры могут пересобираться и при кэше источников (смена режима), когда
-  # resolve_matugen_image ещё не вызывался. Без этого фолбэк matugen image
-  # получает пустой путь вместо видео/кадра.
-  resolve_matugen_image || return 1
   : >"$work/palettes.bin"
   : >"$work/previews.txt"
 
@@ -477,6 +473,9 @@ build_palettes() {
       fi
     fi
     if (( use_image )); then
+      # Кадр нужен только этому фолбэку. При кэше источников и рабочем
+      # `matugen color` конвертер видео вызывать не обязательно.
+      resolve_matugen_image || return 1
       if ! out=$(timeout "$matugen_timeout" matugen image "$matugen_image" \
         --dry-run --mode "$mode" --source-color-index "$i" --json hex 2>/dev/null); then
         fail "matugen color generation failed"
