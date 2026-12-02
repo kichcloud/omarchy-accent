@@ -238,7 +238,7 @@ restore_asset() {
 # раньше. При изменении палитры кладём в оверлей unlock.png и preview-unlock.png
 # и заполняем $m_assets, чтобы reset/uninstall знали, что им принадлежат файлы.
 ensure_login_assets() {
-  local name backup hash assets=$m_assets new='{}' need=0
+  local name backup hash cur_palette assets=$m_assets new='{}' need=0
 
   (( ${WALLPAPER_COLORS_SKIP_LOGIN_ASSETS:-0} == 0 )) || return 0
   if ! command -v magick >/dev/null 2>&1; then
@@ -256,7 +256,15 @@ ensure_login_assets() {
   done
   # Записи от прежней версии не знают хэш палитры: перегенерируем один раз,
   # иначе индикатор логина навсегда останется на mtime-эвристике.
-  [[ -n $m_asset_palette ]] || need=1
+  # Главное: хэш должен совпадать с текущей палитрой. Иначе смена акцента
+  # меняет colors.toml, но файлы ассетов остаются прежними — индикатор
+  # «нужно применить» не гаснет даже после пересборки со старым логотипом.
+  if [[ -n $m_asset_palette && -f $themes/$theme/colors.toml ]]; then
+    cur_palette=$(file_hash "$themes/$theme/colors.toml") || cur_palette=
+    [[ $cur_palette == "$m_asset_palette" ]] || need=1
+  else
+    need=1
+  fi
   (( need )) || return 0
 
   # Чужой или вручную правленный файл сохраняем до перезаписи: reset/uninstall

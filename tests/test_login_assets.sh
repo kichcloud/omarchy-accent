@@ -53,6 +53,17 @@ check 'изначальных бэкапов ассетов нет' \
   jq -e '[."wallpaper-glass".assets[] | .backup] | all(. == "")' "$STATE/managed.json" >/dev/null
 check 'ошибок установки нет' test ! -e "$STATE/last-error"
 
+# --- смена палитры обязана перегенерировать ассеты ---
+# Иначе colors.toml новый, а unlock.png остаётся от прежнего акцента: индикатор
+# «применить заново» не гаснет даже после пересборки со старым логотипом.
+old_ap=$(jq -r '."wallpaper-glass".asset_palette' "$STATE/managed.json")
+$BIN/wallpaper-colors pick 1 >/dev/null
+new_ap=$(jq -r '."wallpaper-glass".asset_palette' "$STATE/managed.json")
+check 'смена акцента обновляет asset_palette' test "$old_ap" != "$new_ap"
+check 'asset_palette совпадает с текущим colors.toml' \
+  eq "$new_ap" "$(sha256sum "$T/colors.toml" | cut -d' ' -f1)"
+$BIN/wallpaper-colors pick 0 >/dev/null
+
 # --- индикатор устаревших ассетов логина ---
 PLY=$TMP/plymouth
 mkdir -p "$PLY"
