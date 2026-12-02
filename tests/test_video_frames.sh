@@ -86,6 +86,18 @@ check 'изображение работает без ffmpegthumbnailer' test ! 
 check 'изображение: matugen видит сам файл обоев' \
   grep -qF "image $CUR/bg.jpg " "$TMP/matugen.log"
 
+# --- смена режима при кэше источников и старом matugen без `color` ---
+ln -nsf "$VIDEO" "$CUR/background"
+rm -f "$STATE/sources.json" "$STATE/mode"
+export MATUGEN_FAIL_COLOR=1
+$BIN/wallpaper-colors sources >/dev/null
+: >"$TMP/matugen.log"
+$BIN/wallpaper-colors mode dark >/dev/null
+no_empty_image() { ! grep -qE '^image +--' "$TMP/matugen.log"; }
+check 'фолбэку matugen передан кадр, а не пустой путь' no_empty_image
+unset MATUGEN_FAIL_COLOR
+rm -f "$STATE/mode"
+
 # --- отсутствие конвертера: понятная ошибка без спама в last-error ---
 ln -nsf "$VIDEO" "$CUR/background"
 rm -f "$STATE/sources.json" "$STATE/last-error" "$STATE/frames"/*.png

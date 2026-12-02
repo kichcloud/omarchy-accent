@@ -459,6 +459,10 @@ prepare_sources() {
 # палитра строится из уже извлечённого цвета, без повторного декодирования.
 build_palettes() {
   local i c out palette preview combined use_image=0
+  # Палитры могут пересобираться и при кэше источников (смена режима), когда
+  # resolve_matugen_image ещё не вызывался. Без этого фолбэк matugen image
+  # получает пустой путь вместо видео/кадра.
+  resolve_matugen_image || return 1
   : >"$work/palettes.bin"
   : >"$work/previews.txt"
 
