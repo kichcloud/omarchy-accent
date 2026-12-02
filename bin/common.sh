@@ -114,6 +114,11 @@ valid_theme_name() {
   [[ -n $1 && $1 =~ ^[A-Za-z0-9._-]+$ && $1 != . && $1 != .. ]]
 }
 
+# Видео-обои: тот же набор расширений, что у Omarchy и карусели обоев.
+is_video_path() {
+  [[ ${1,,} =~ \.(mp4|m4v|mov|webm|mkv|avi)$ ]]
+}
+
 # OMARCHY_PATH — стандартная переменная Omarchy, но унаследовать можно что
 # угодно. Принимаем только абсолютный путь без `..`, иначе стоковый root.
 omarchy_root() {
@@ -148,6 +153,11 @@ require_deps() {
 
 log_error() {
   ensure_state
+  # Служба опрашивает состояние каждые 2 с. Одинаковую ошибку пишем один раз:
+  # иначе last-error превращается в тысячу строк и настоящую проблему не видно.
+  local last
+  last=$(state_get last-error | tail -n 1)
+  [[ ${last#* } == "$*" ]] && return 0
   state_append "$STATE_DIR/last-error" "$(date -Is) $*" || true
 }
 

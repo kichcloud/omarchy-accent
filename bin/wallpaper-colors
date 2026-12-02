@@ -30,6 +30,9 @@ cache_schema=2
 mtime=
 size=
 ident=
+# Фактический файл для matugen: для видео-обоев это извлечённый кадр, а не
+# само видео. $image остаётся видео — по нему ключуются кэш, picks и managed.
+matugen_image=
 src_colors=()
 sources_json=
 palettes_json=
@@ -80,7 +83,7 @@ need_tools() {
 
 source_colors() {
   local out
-  if ! out=$(timeout "$matugen_timeout" matugen image "$image" \
+  if ! out=$(timeout "$matugen_timeout" matugen image "$matugen_image" \
     --show-source-colors --dry-run --json hex 2>/dev/null); then
     fail "matugen could not read the wallpaper"
     return 1
@@ -328,6 +331,69 @@ image_meta() {
   read -r mtime size ident <<<"$meta"
 }
 
+# matugen открывает файл как image и падает на .mp4. Для видео-обоев берём
+# один кадр — как стоковый omarchy-menu-images, на 10% (минуя заставку), —
+# и скармливаем его matugen. $image остаётся видео: кэш палитр, picks.json и
+# managed.json ключуются по нему, а не по временному кадру.
+resolve_matugen_image() {
+  matugen_image=$image
+  is_video_path "$image" || return 0
+
+  local frames=$state/frames stamp key frame tmp seek=0 seconds
+  local -a extract=()
+  if ! stamp=$(stat -Lc '%Y:%s:%d:%i' -- "$image" 2>/dev/null); then
+    fail "could not inspect the video wallpaper"
+    return 1
+  fi
+  key=$(printf '%s|%s' "$image" "$stamp" | sha256sum) || return 1
+  frame=$frames/${key%% *}.png
+
+  # Кадр кэшируется по идентичности видео: смена mtime/размера/inode или
+  # пути — извлечение повторяется один раз за изменение.
+  if [[ -f $frame && ! -L $frame && -s $frame ]]; then
+    matugen_image=$frame
+    return 0
+  fi
+
+  if [[ -e $frames || -L $frames ]]; then
+    [[ -d $frames && ! -L $frames ]] || { fail "unsafe frames directory"; return 1; }
+  else
+    mkdir -p "$frames" || return 1
+    chmod 700 "$frames" || true
+  fi
+
+  tmp=$(mktemp --suffix=.png "$frames/.frame.XXXXXX") || return 1
+  if command -v ffmpegthumbnailer >/dev/null 2>&1; then
+    extract=(ffmpegthumbnailer -i "$image" -o "$tmp" -s 1536 -q 8 -c png)
+  elif command -v ffmpeg >/dev/null 2>&1; then
+    if command -v ffprobe >/dev/null 2>&1; then
+      seconds=$(timeout "$matugen_timeout" ffprobe -v error \
+        -show_entries format=duration -of default=nw=1:nk=1 -i "$image" 2>/dev/null || true)
+      if [[ $seconds =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+        seek=$(awk -v s="$seconds" 'BEGIN { printf "%.2f", s * 0.1 }')
+      fi
+    fi
+    extract=(ffmpeg -hide_banner -loglevel error -ss "$seek" -i "$image"
+      -frames:v 1 -vf 'scale=1536:-2' -y "$tmp")
+  else
+    rm -f -- "$tmp"
+    fail "video wallpaper needs ffmpegthumbnailer or ffmpeg"
+    return 1
+  fi
+
+  if ! timeout "$matugen_timeout" "${extract[@]}" >/dev/null 2>&1 || [[ ! -s $tmp ]]; then
+    rm -f -- "$tmp"
+    fail "could not extract a frame from the video wallpaper"
+    return 1
+  fi
+  if ! mv -f -- "$tmp" "$frame"; then
+    rm -f -- "$tmp"
+    return 1
+  fi
+  chmod 600 -- "$frame" || true
+  matugen_image=$frame
+}
+
 # Кэш читается одним jq-процессом: заголовок (режим, палитры, превью, источники
 # как JSON) и сами цвета по строке. Пустой вывод или неполный заголовок = кэш
 # не подходит и источники извлекаются заново.
@@ -376,6 +442,8 @@ prepare_sources() {
   cache_hit=0
 
   if ! cache_read; then
+    # Кадр нужен только при отсутствии кэша: на кэше matugen не вызывается.
+    resolve_matugen_image || return 1
     source_colors >"$srcfile" || return 1
     mapfile -t src_colors <"$srcfile"
     if (( ${#src_colors[@]} == 0 )); then
@@ -405,7 +473,7 @@ build_palettes() {
       fi
     fi
     if (( use_image )); then
-      if ! out=$(timeout "$matugen_timeout" matugen image "$image" \
+      if ! out=$(timeout "$matugen_timeout" matugen image "$matugen_image" \
         --dry-run --mode "$mode" --source-color-index "$i" --json hex 2>/dev/null); then
         fail "matugen color generation failed"
         return 1
