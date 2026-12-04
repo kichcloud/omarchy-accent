@@ -16,3 +16,5 @@ jobs:
           bash tests/test_shell_behavior.sh
           bash tests/test_install_uninstall.sh
           bash tests/test_login_assets.sh
+          bash tests/test_video_frames.sh
+          bash tests/test_hardening.sh

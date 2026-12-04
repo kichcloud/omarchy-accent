@@ -40,28 +40,32 @@ check 'install --ensure обновил uninstall.sh без смены верси
 check 'install --ensure сохранил install-version' \
   eq "$(file "$STATE/install-version")" "$(jq -r .version "$ROOT/manifest.json")"
 cp "$ROOT/bin/uninstall" "$STATE/uninstall.sh"
+sha256sum "$STATE/uninstall.sh" | cut -d' ' -f1 >"$STATE/uninstall.sha256"
 
-# --- выгрузка сервиса: очистка только при выключенном плагине ---
+# --- выгрузка сервиса: очистка только при реальном удалении плагина ---
 # Omarchy не поддерживает хуки удаления: `omarchy plugin remove` выключает
-# плагин (сервис уничтожается) и удаляет каталог. Очистку выполняет сам
-# сервис через uninstall --on-unload.
+# плагин (сервис уничтожается) и затем удаляет каталог. Очистку выполняет сам
+# сервис через uninstall --on-unload, гейтя её по исчезновению каталога.
 
-# shell.json всё ещё содержит плагин → он включён, тему не трогаем.
+# Плагин установлен (каталог на месте) → тему не трогаем, даже если entry
+# убрали с бара: listPlugins в этом случае тоже сообщает enabled=false.
 "$STATE/uninstall.sh" --on-unload
-check 'unload при включённом плагине сохраняет тему' grep -q '^accent' "$THEMES/wallpaper-glass/colors.toml"
-check 'unload при включённом плагине сохраняет state' test -d "$STATE"
+check 'unload при установленном плагине сохраняет тему' grep -q '^accent' "$THEMES/wallpaper-glass/colors.toml"
+check 'unload при установленном плагине сохраняет state' test -d "$STATE"
 
 # Сессия завершается, IPC недоступен → тоже ничего не меняем.
 OMARCHY_SHELL_DOWN=1 "$STATE/uninstall.sh" --on-unload
 check 'unload без оболочки сохраняет state' test -d "$STATE"
 check 'unload без оболочки сохраняет тему' grep -q '^accent' "$THEMES/wallpaper-glass/colors.toml"
 
-# Плагин выключен: id убран из shell.json.
+# Плагин удалён: каталога нет, как после `omarchy plugin remove`.
 printf '{"bar":{"layout":{"right":[]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
+rm -rf "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
 out=$("$STATE/uninstall.sh" --on-unload 2>&1)
-check 'unload после выключения возвращает тему' grep -q 'original theme palette' "$THEMES/wallpaper-glass/colors.toml"
-check 'unload после выключения удаляет state' test ! -d "$STATE"
-check 'unload после выключения молчит' eq "$out" ""
+check 'unload после удаления возвращает тему' grep -q 'original theme palette' "$THEMES/wallpaper-glass/colors.toml"
+check 'unload после удаления удаляет state' test ! -d "$STATE"
+check 'unload после удаления молчит' eq "$out" ""
+mkdir -p "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
 
 printf '%s\n' "$ORIGINAL_SHELL_JSON" >"$HOME_DIR/.config/omarchy/shell.json"
 "$BIN/install" >/dev/null 2>&1 || { echo "reinstall failed"; exit 1; }
@@ -89,11 +93,13 @@ jq --arg p "$TMP/old-state/backups/$backup_name" \
   '."wallpaper-glass".backup = $p' "$STATE/managed.json" >"$TMP/managed.moved.json"
 mv "$TMP/managed.moved.json" "$STATE/managed.json"
 printf '{"bar":{"layout":{"right":[]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
+rm -rf "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
 out=$("$STATE/uninstall.sh" --on-unload 2>&1)
 check 'unload после переноса state не падает' eq "$out" ""
 check 'unload после переноса возвращает тему' grep -q 'original theme palette' "$THEMES/wallpaper-glass/colors.toml"
 check 'unload после переноса удаляет state' test ! -d "$STATE"
 printf '%s\n' "$ORIGINAL_SHELL_JSON" >"$HOME_DIR/.config/omarchy/shell.json"
+mkdir -p "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
 "$BIN/install" >/dev/null 2>&1 || { echo "reinstall after state move failed"; exit 1; }
 
 # Запись о теме без исходного colors.toml: пустой backup не должен сдвигать
@@ -175,6 +181,7 @@ jq --arg b "$dirty" '."wallpaper-glass".backup = $b' "$STATE/managed.json" >"$TM
 mv "$TMP/managed.dirty.json" "$STATE/managed.json"
 
 printf '{"bar":{"layout":{"right":[]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
+rm -rf "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
 : >"$LOG"
 OMARCHY_PATH="$TMP/share/omarchy" "$STATE/uninstall.sh" --on-unload >/dev/null 2>&1
 check 'uninstall вернул стоковую палитру' grep -q 'stock palette' "$THEMES/wallpaper-glass/colors.toml"

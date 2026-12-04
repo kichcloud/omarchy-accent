@@ -63,6 +63,9 @@ if ! cmp -s "$ROOT/bin/uninstall" "$STATE_DIR/uninstall.sh" 2>/dev/null; then
   state_write "$STATE_DIR/uninstall.sh" <"$ROOT/bin/uninstall"
   chmod +x "$STATE_DIR/uninstall.sh"
 fi
+# Хэш исполняемой копии: uninstall сверит себя с ним перед очисткой.
+sha256sum "$STATE_DIR/uninstall.sh" 2>/dev/null | { read -r sum rest; printf '%s\n' "$sum"; } |
+  state_write "$STATE_DIR/uninstall.sha256" || true
 
 if [[ ${1:-} == --ensure ]] && [[ $(state_get install-version) == "$VERSION" ]]; then
   exit 0

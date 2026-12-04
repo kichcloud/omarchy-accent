@@ -110,8 +110,9 @@ ensure_state_file() {
 }
 
 # Имя темы используется как имя каталога и как аргумент внешних команд.
+# Ведущий '-' запрещён: grep и подкоманды иначе принимают имя за опцию.
 valid_theme_name() {
-  [[ -n $1 && $1 =~ ^[A-Za-z0-9._-]+$ && $1 != . && $1 != .. ]]
+  [[ -n $1 && $1 =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ && $1 != . && $1 != .. ]]
 }
 
 # Видео-обои: тот же набор расширений, что у Omarchy и карусели обоев.
@@ -119,15 +120,40 @@ is_video_path() {
   [[ ${1,,} =~ \.(mp4|m4v|mov|webm|mkv|avi)$ ]]
 }
 
+# Общая проверка «корня» из окружения: абсолютный путь без `..` и без
+# симлинков в компонентах. Возвращает 1 для чужого/подменённого пути.
+safe_root() {
+  local p=$1
+  [[ $p == /* && $p != *".."* ]] || return 1
+  while [[ $p == /* && $p != / ]]; do
+    [[ ! -L $p ]] || return 1
+    p=${p%/*}
+  done
+  return 0
+}
+
 # OMARCHY_PATH — стандартная переменная Omarchy, но унаследовать можно что
-# угодно. Принимаем только абсолютный путь без `..`, иначе стоковый root.
+# угодно. Принимаем только безопасный абсолютный путь, иначе стоковый root.
 omarchy_root() {
   local p=${OMARCHY_PATH:-/usr/share/omarchy}
-  case $p in
-    /*) [[ $p != *".."* ]] || p=/usr/share/omarchy ;;
-    *) p=/usr/share/omarchy ;;
-  esac
+  safe_root "$p" || p=/usr/share/omarchy
   printf '%s\n' "$p"
+}
+
+# Каталог для block-lock'а, общего с omarchy-theme-set. Путь имеет значение:
+# стоковая команда берёт ровно ${XDG_RUNTIME_DIR:-/tmp}/omarchy-theme-set.lock.
+# Невалидное окружение не подменяем молча на /tmp — это разорвёт общий lock.
+theme_lock_dir() {
+  local p=${XDG_RUNTIME_DIR:-}
+  if [[ -z $p ]]; then
+    printf '%s\n' /tmp
+    return 0
+  fi
+  if safe_root "$p" && [[ -d $p ]]; then
+    printf '%s\n' "$p"
+    return 0
+  fi
+  return 1
 }
 
 # Уведомление об отсутствующей зависимости показываем один раз на установку.
@@ -153,12 +179,23 @@ require_deps() {
 
 log_error() {
   ensure_state
-  # Служба опрашивает состояние каждые 2 с. Одинаковую ошибку пишем один раз:
-  # иначе last-error превращается в тысячу строк и настоящую проблему не видно.
-  local last
-  last=$(state_get last-error | tail -n 1)
-  [[ ${last#* } == "$*" ]] && return 0
-  state_append "$STATE_DIR/last-error" "$(date -Is) $*" || true
+  # last-error читает панель. Не даём тексту расти бесконечно и не повторяем
+  # уже записанное сообщение, даже если оно было не последней строкой.
+  local path=$STATE_DIR/last-error line
+  [[ -L $path ]] && return 0
+  local -a keep=()
+  if [[ -f $path ]]; then
+    while IFS= read -r line; do
+      [[ ${line#* } == "$*" ]] && return 0
+      keep+=("$line")
+    done <"$path"
+  fi
+  ((${#keep[@]} >= 49)) && keep=("${keep[@]: -48}")
+  {
+    if ((${#keep[@]} > 0)); then printf '%s\n' "${keep[@]}"; fi
+    date -Is | tr -d '\n'
+    printf ' %s\n' "$*"
+  } | state_write "$path" || true
 }
 
 clear_error() { rm -f "$STATE_DIR/last-error"; }

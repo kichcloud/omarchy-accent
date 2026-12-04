@@ -23,6 +23,13 @@ out=$2
 command -v magick >/dev/null || { echo "login-assets: magick is required" >&2; exit 3; }
 command -v awk >/dev/null || { echo "login-assets: awk is required" >&2; exit 3; }
 
+# ImageMagick работает с пользовательскими файлами из унаследованных путей:
+# ограничиваем время одной операции, чтобы сбой decoder/delegate не вешал службу.
+magick_timeout=${OMARCHY_ACCENT_MAGICK_TIMEOUT:-30}
+[[ $magick_timeout =~ ^[0-9]+$ ]] && (( 10#$magick_timeout >= 1 && 10#$magick_timeout <= 300 )) ||
+  magick_timeout=30
+magick_run() { timeout "$magick_timeout" magick "$@"; }
+
 read_color() {
   local key=$1 value
   value=$(grep -m1 -E "^$key = \"#[0-9a-fA-F]{6}\"" "$palette" | sed -E 's/^[^=]+= *"([^"]+)".*/\1/') || true
@@ -57,20 +64,20 @@ trap 'rm -rf -- "$stage"' EXIT
 
 # Ровно та же операция, которой стоковые темы красят свой unlock.png:
 #   magick logo.png -channel RGB +level-colors '#accent','#accent' unlock.png
-magick "$source_logo" -channel RGB +level-colors "#$accent","#$accent" "$stage/unlock.png"
+magick_run "$source_logo" -channel RGB +level-colors "#$accent","#$accent" "$stage/unlock.png"
 
 # --- превью в стиле omarchy-plymouth-preview, без финального imv ---
 for asset in bullet.png entry.png lock.png; do
   cp -f -- "$source_dir/$asset" "$stage/$asset"
-  magick "$stage/$asset" -channel RGB +level-colors "#$fg","#$fg" "$stage/$asset"
+  magick_run "$stage/$asset" -channel RGB +level-colors "#$fg","#$fg" "$stage/$asset"
 done
 
 canvas_w=1920
 canvas_h=1080
-logo_w=$(magick identify -format '%w' "$stage/unlock.png")
-logo_h=$(magick identify -format '%h' "$stage/unlock.png")
-entry_w=$(magick identify -format '%w' "$stage/entry.png")
-entry_h=$(magick identify -format '%h' "$stage/entry.png")
+logo_w=$(magick_run identify -format '%w' "$stage/unlock.png")
+logo_h=$(magick_run identify -format '%h' "$stage/unlock.png")
+entry_w=$(magick_run identify -format '%w' "$stage/entry.png")
+entry_h=$(magick_run identify -format '%h' "$stage/entry.png")
 # Передаём числа через -v, а не интерполируем в текст awk-программы.
 lock_h=$(awk -v h="$entry_h" 'BEGIN{print int(h * 0.8)}')
 lock_w=$(awk -v h="$lock_h" 'BEGIN{print int(84 * h / 96)}')
@@ -89,7 +96,7 @@ for i in 0 1 2 3; do
   bullet_args+=( '(' "$stage/bullet.png" -resize 7x7 ')' -geometry +"${bx}"+"${bullet_y}" -composite )
 done
 
-magick -size "${canvas_w}x${canvas_h}" "xc:#$bg" \
+magick_run -size "${canvas_w}x${canvas_h}" "xc:#$bg" \
   "$stage/unlock.png" -geometry +"${logo_x}"+"${logo_y}" -composite \
   "$stage/entry.png" -geometry +"${entry_x}"+"${entry_y}" -composite \
   '(' "$stage/lock.png" -resize "${lock_w}x${lock_h}" ')' \

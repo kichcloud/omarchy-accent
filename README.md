@@ -125,6 +125,8 @@ omarchy plugin remove io.github.kichcloud.omarchy-accent
 bash tests/test_shell_behavior.sh
 bash tests/test_install_uninstall.sh
 bash tests/test_login_assets.sh
+bash tests/test_video_frames.sh
+bash tests/test_hardening.sh
 omarchy plugin validate .
 ```
 

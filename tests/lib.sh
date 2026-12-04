@@ -74,7 +74,8 @@ SH
 setup_home() {
   mkdir -p "$STATE" "$CUR/theme" "$HOME_DIR/.config/omarchy" \
            "$HOME_DIR/.config/hypr" "$THEMES/wallpaper-glass" "$STUBS" \
-           "$RUNTIME" "$HOME_DIR/.local/share/icons"
+           "$RUNTIME" "$HOME_DIR/.local/share/icons" \
+           "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
 
   printf 'wallpaper-glass\n' >"$CUR/theme.name"
   printf '# fake\n' >"$CUR/bg.jpg"

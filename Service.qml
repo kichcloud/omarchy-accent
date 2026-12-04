@@ -44,14 +44,15 @@ Item {
 
   // Omarchy 4.5 не запускает хуки при `omarchy plugin remove`: плагин сначала
   // выключается (сервис уничтожается), затем каталог удаляется. Поэтому
-  // очистку делает сам сервис в момент выгрузки. Скрипт берётся из state и
-  // переживает удаление каталога; при выходе из сессии он видит, что плагин
-  // всё ещё включён, и ничего не меняет.
+  // очистку делает сам сервис в момент выгрузки. В обычном случае каталог ещё
+  // есть — берём original: исполняемая копия в state доступна для записи и не
+  // является доверенной. Копия нужна только как fallback, если каталог уже
+  // удалён. При выходе из сессии каталог на месте, и скрипт ничего не меняет.
   Component.onDestruction: {
     Quickshell.execDetached([
       "bash", "-c",
       'u=$1; [[ -f $u ]] || u=$2; [[ -f $u ]] && exec bash "$u" --on-unload',
-      "io.github.kichcloud.omarchy-accent-unload", root.stateUninstall, root.localUninstall
+      "io.github.kichcloud.omarchy-accent-unload", root.localUninstall, root.stateUninstall
     ])
   }
 
@@ -140,7 +141,8 @@ Item {
 
   Process {
     id: bgStampProc
-    command: ["bash", "-c", "stat -Lc '%Y %s %d:%i' -- \"$1\" 2>/dev/null || true",
+    // %y (наносекунды) ловит перезапись обоев «на месте» в ту же секунду.
+    command: ["bash", "-c", "stat -Lc '%y %s %d:%i' -- \"$1\" 2>/dev/null || true",
       "omarchy-accent-bg-check", root.currentDir + "/background"]
     stdout: StdioCollector {
       waitForEnd: true

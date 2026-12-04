@@ -61,9 +61,29 @@ state_append() {
   chmod 600 -- "$path" 2>/dev/null || true
 }
 
+# Ведущий '-' запрещён: иначе `omarchy theme set "$theme"` примет имя за опцию.
 valid_theme_name() {
-  [[ -n $1 && $1 =~ ^[A-Za-z0-9._-]+$ && $1 != . && $1 != .. ]]
+  [[ -n $1 && $1 =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ && $1 != . && $1 != .. ]]
 }
+
+# Тот же guard, что и в common.sh: абсолютный путь без `..` и симлинков.
+safe_root() {
+  local p=$1
+  [[ $p == /* && $p != *".."* ]] || return 1
+  [[ ! -L $p ]] || return 1
+  while [[ $p == /* && $p != / ]]; do
+    [[ ! -L $p ]] || return 1
+    p=${p%/*}
+  done
+  return 0
+}
+
+clamp_timeout() {
+  local v=$1 lo=$2 hi=$3 fallback=$4
+  [[ $v =~ ^[0-9]+$ ]] && (( 10#$v >= lo && 10#$v <= hi )) || v=$fallback
+  printf '%s\n' "$v"
+}
+theme_timeout=$(clamp_timeout "${OMARCHY_ACCENT_THEME_TIMEOUT:-180}" 1 600 180)
 
 # Корень состояния Omarchy строим лексически из канонического HOME. Uniq-
 # переменная плагина из окружения игнорируется: общий STATE_DIR может быть
@@ -127,10 +147,7 @@ resolve_backup() {
 
 stock_theme_dir() {
   local p=${OMARCHY_PATH:-/usr/share/omarchy}
-  case $p in
-    /*) [[ $p != *".."* ]] || p=/usr/share/omarchy ;;
-    *) p=/usr/share/omarchy ;;
-  esac
+  safe_root "$p" || p=/usr/share/omarchy
   printf '%s\n' "$p/themes/$1"
 }
 
@@ -154,8 +171,10 @@ rebuild_login() {
   if command -v omarchy-launch-floating-terminal-with-presentation >/dev/null 2>&1; then
     # Лаунчер живёт, пока команда в терминале не завершится (в том числе пока
     # ждёт подтверждения прав). Не блокируем выгрузку сервиса и очистку state.
-    omarchy-launch-floating-terminal-with-presentation \
-      omarchy-plymouth-set-by-theme "$theme" </dev/null >/dev/null 2>&1 &
+    # Потомок не должен наследовать fd 9: лаунчер живёт, пока ждёт sudo, и
+    # удерживал бы state-блокировку после выхода uninstall.
+    ( exec 9>&-; exec omarchy-launch-floating-terminal-with-presentation \
+        omarchy-plymouth-set-by-theme "$theme" </dev/null >/dev/null 2>&1 ) &
     return 0
   fi
   if command -v omarchy-notification-send >/dev/null 2>&1; then
@@ -166,26 +185,50 @@ rebuild_login() {
   return 1
 }
 
+# Копия в state исполняется сервисом; каталог state доступен для записи.
+# Сверяем скрипт с хэшом, записанным при установке. Отсутствующий хэш означает
+# старую установку — пропускаем проверку для совместимости.
+verify_self() {
+  local hash_file=$STATE/uninstall.sha256 expected actual
+  [[ -f $hash_file && ! -L $hash_file ]] || return 0
+  expected=$(cat "$hash_file" 2>/dev/null)
+  [[ -n $expected ]] || return 0
+  actual=$(sha256sum "$0" 2>/dev/null)
+  actual=${actual%% *}
+  [[ $actual == "$expected" ]]
+}
+
 if [[ ! -d $STATE ]]; then
   (( on_unload )) || printf 'Omarchy Accent is not installed\n'
   exit 0
 fi
 
+if ! verify_self; then
+  echo "uninstall: state copy of uninstall.sh is modified; refusing to run" >&2
+  record_error "uninstall: state copy is modified"
+  exit 1
+fi
+
 # Omarchy не умеет хуки удаления: `omarchy plugin remove` выключает плагин,
-# выгружая сервис, и удаляет каталог. Поэтому очистку делает сервис при
-# выгрузке — но только если плагин действительно выключен. При завершении
-# сессии shell тоже уничтожает сервис, и тогда тему трогать нельзя.
-plugin_enabled() {
-  local out
-  command -v omarchy-shell >/dev/null 2>&1 || return 0
-  out=$(timeout 5 omarchy-shell shell listPlugins 2>/dev/null) || return 0
-  [[ -n $out ]] || return 0
-  command -v jq >/dev/null 2>&1 || return 0
-  jq -e --arg id "$PLUGIN_ID" 'any(.[]?; .id == $id and .enabled == true)' \
-    <<<"$out" >/dev/null 2>&1
+# выгружая сервис, и лишь затем удаляет/перемещает каталог. Поэтому очистку
+# делает сервис при выгрузке.
+#
+# Нельзя гейтить по `listPlugins.enabled`: для bar-widget это просто «есть ли
+# entry в баре». Удаление виджета с бара и `omarchy plugin disable` дают тот же
+# результат, что и remove, — и привели бы к потере палитры и бэкапов у всё ещё
+# установленного плагина. Надёжный признак удаления — исчезновение исходного
+# каталога. `remove` вызывает выгрузку до mv, поэтому ждём его ограниченное
+# время; при завершении сессии каталог остаётся на месте и тема не трогается.
+plugin_source_gone() {
+  local src=$HOME/.config/omarchy/plugins/$PLUGIN_ID i
+  for (( i = 0; i < 20; i++ )); do
+    [[ ! -e $src && ! -L $src ]] && return 0
+    sleep 0.1
+  done
+  return 1
 }
 
-if (( on_unload )) && plugin_enabled; then
+if (( on_unload )) && ! plugin_source_gone; then
   exit 0
 fi
 
@@ -289,9 +332,26 @@ if [[ -f $STATE/managed.json ]]; then
     record_error "uninstall: jq is required to restore theme files"
     exit 1
   fi
-  if ! jq -e . "$STATE/managed.json" >/dev/null 2>&1; then
+  # Пустая/битая структура — не причина тихо удалять state вместе с бэкапами.
+  # Требуем объект и успешную сборку полных NUL-записей; при любой ошибке
+  # выходим, оставив state нетронутым.
+  if ! jq -e 'type == "object"' "$STATE/managed.json" >/dev/null 2>&1; then
     echo "uninstall: managed.json is invalid; state kept in $STATE" >&2
     record_error "uninstall: managed.json is invalid"
+    exit 1
+  fi
+  dump=$(mktemp) || { record_error "uninstall: could not read managed.json"; exit 1; }
+  expected=
+  processed=0
+  expected=$(jq 'length' "$STATE/managed.json" 2>/dev/null) || expected=
+  if [[ -z $expected ]] ||
+     ! jq -j 'to_entries[] |
+       (.key, "\u0000", (.value.backup // ""), "\u0000",
+        ((.value.assets // {}) | tojson), "\u0000")' \
+       "$STATE/managed.json" >"$dump" 2>/dev/null; then
+    echo "uninstall: could not parse managed.json; state kept in $STATE" >&2
+    record_error "uninstall: could not parse managed.json"
+    rm -f -- "$dump"
     exit 1
   fi
   # Таб — пробельный символ IFS, поэтому пустой backup в записи сдвигал поля
@@ -300,24 +360,35 @@ if [[ -f $STATE/managed.json ]]; then
         IFS= read -r -d '' backup &&
         IFS= read -r -d '' assets; do
     [[ -n $theme ]] || continue
+    (( processed++ ))
     if restore_theme "$theme" "$backup" "$assets"; then
       changed=1
     else
       failed=1
     fi
-  done < <(jq -j 'to_entries[] |
-    (.key, "\u0000", (.value.backup // ""), "\u0000",
-     ((.value.assets // {}) | tojson), "\u0000")' \
-    "$STATE/managed.json" 2>/dev/null || true)
+  done <"$dump"
+  rm -f -- "$dump"
+  if (( processed != expected )); then
+    echo "uninstall: managed.json entries are incomplete; state kept in $STATE" >&2
+    record_error "uninstall: incomplete managed.json"
+    exit 1
+  fi
 fi
 
 if (( changed )); then
   theme=$(cat "$CURRENT/theme.name" 2>/dev/null || true)
   if [[ -n $theme ]] && valid_theme_name "$theme"; then
-    OMARCHY_THEME_SKIP_BACKGROUND=1 omarchy theme set "$theme" >/dev/null 2>&1 ||
-      echo "uninstall: could not re-apply the active theme; run 'omarchy theme set $theme'" >&2
+    # Отказ применять восстановленную тему фатален: иначе active theme останется
+    # перекрашенной, а единственные бэкапы будут удалены вместе с state.
+    if ! OMARCHY_THEME_SKIP_BACKGROUND=1 timeout "$theme_timeout" \
+        omarchy theme set "$theme" >/dev/null 2>&1; then
+      echo "uninstall: could not re-apply the active theme; state kept in $STATE" >&2
+      record_error "uninstall: could not re-apply the active theme"
+      exit 1
+    fi
     # Стоковая theme set не трогает Plymouth/SDDM: пересобираем логин из
     # восстановленной темы. sudo подтверждает пользователь в плавающем терминале.
+    # Отказ запустить пересборку — предупреждение, но не потеря бэкапов.
     rebuild_login "$theme" ||
       echo "uninstall: could not start login theme rebuild; run 'omarchy plymouth set-by-theme $theme'" >&2
   fi
@@ -353,8 +424,6 @@ if ! plugin_marker_is_ours; then
 fi
 
 rm -rf "$STATE"
-if (( on_unload )); then
-  printf 'Omarchy Accent cleaned up after unload\n'
-else
+if (( ! on_unload )); then
   printf 'Omarchy Accent uninstalled. Now run: omarchy plugin remove %s\n' "$PLUGIN_ID"
 fi

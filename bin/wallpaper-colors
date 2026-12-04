@@ -18,16 +18,21 @@ work=
 tmp=
 # Таймауты — настройки этого плагина: неймспейс и числовая проверка не дают
 # унаследованной переменной выключить защиту от зависшей внешней команды.
-matugen_timeout=${OMARCHY_ACCENT_MATUGEN_TIMEOUT:-20}
-[[ $matugen_timeout =~ ^[0-9]+$ ]] || matugen_timeout=20
-theme_timeout=${OMARCHY_ACCENT_THEME_TIMEOUT:-180}
-[[ $theme_timeout =~ ^[0-9]+$ ]] || theme_timeout=180
+# `timeout 0` означает «без ограничения», поэтому 0 и очень большие значения
+# отклоняются: зависший matugen/омarchy не должен вешать службу.
+clamp_timeout() {
+  local v=$1 lo=$2 hi=$3 fallback=$4
+  [[ $v =~ ^[0-9]+$ ]] && (( 10#$v >= lo && 10#$v <= hi )) || v=$fallback
+  printf '%s\n' "$v"
+}
+matugen_timeout=$(clamp_timeout "${OMARCHY_ACCENT_MATUGEN_TIMEOUT:-20}" 1 300 20)
+theme_timeout=$(clamp_timeout "${OMARCHY_ACCENT_THEME_TIMEOUT:-180}" 1 600 180)
 # Меняйте при изменении формата кэша или генерации палитр: старые кэши
 # пересоберутся сами, без ручной чистки state.
-cache_schema=2
+cache_schema=3
 
 # Заполняются prepare_sources/ensure_cache и общие для sync и sources.
-mtime=
+mtime_ns=
 size=
 ident=
 # Фактический файл для matugen: для видео-обоев это извлечённый кадр, а не
@@ -95,7 +100,12 @@ source_colors() {
 read_current() {
   # `<>` не усекает общий lock-файл: flock использует только сам fd, а не
   # содержимое, поэтому усечение не нужно и опасно при подмене симлинка.
-  exec 8<>"${XDG_RUNTIME_DIR:-/tmp}/omarchy-theme-set.lock"
+  local lock_dir
+  lock_dir=$(theme_lock_dir) || {
+    fail "invalid XDG_RUNTIME_DIR; refusing to use an unsafe lock path"
+    return 1
+  }
+  exec 8<>"$lock_dir/omarchy-theme-set.lock"
   if ! flock -w 30 8; then
     exec 8>&-
     fail "timed out waiting for omarchy theme set"
@@ -134,15 +144,22 @@ lock_and_read() {
 }
 
 # Симлинк на каталог с .git — тоже git-тема: -d разрешает symlink.
-from_git() { [[ -d $themes/$theme/.git ]]; }
+# .git может быть каталогом, symlink'ом или файлом `gitdir: ...` (worktree).
+from_git() { [[ -e $themes/$theme/.git ]]; }
 # Файла off может не быть: его создаёт только reset. Так CLI не пишет на диск
 # при каждом запуске.
-is_off() { [[ -f $off ]] && grep -qxF "$theme" "$off"; }
+is_off() { [[ -f $off ]] && grep -qxF -- "$theme" "$off"; }
 # Битый picks.json — ошибка, а не тихий сброс выбора для всех обоев.
 picked() {
   local v
   [[ -f $picks ]] || { printf '0\n'; return 0; }
-  v=$(jq -er --arg i "$image" '.[$i] // 0' "$picks") || return 1
+  # Нечисловое значение прежде попадало в арифметику и давало unbound variable
+  # без диагностики. Теперь отказ явный, а picks.json остаётся нетронутым.
+  if ! v=$(jq -r --arg i "$image" '.[$i] // 0' "$picks" 2>/dev/null) ||
+     [[ ! $v =~ ^[0-9]+$ ]]; then
+    fail "corrupt picks.json"
+    return 1
+  fi
   printf '%s\n' "$v"
 }
 
@@ -180,12 +197,12 @@ set_managed() {
   jq --arg t "$theme" --arg b "$backup" --arg h "$hash" --arg i "$image" \
     --arg ap "$m_asset_palette" --argjson a "$assets" \
     '.[$t] = {backup:$b, hash:$h, image:$i, assets:$a, asset_palette:$ap}' \
-    "$managed" >"$work/managed.json"
-  mv -f "$work/managed.json" "$managed"
+    "$managed" >"$work/managed.json" || return 1
+  mv -f "$work/managed.json" "$managed" || return 1
 }
 drop_managed() {
-  jq --arg t "$theme" 'del(.[$t])' "$managed" >"$work/managed.json"
-  mv -f "$work/managed.json" "$managed"
+  jq --arg t "$theme" 'del(.[$t])' "$managed" >"$work/managed.json" || return 1
+  mv -f "$work/managed.json" "$managed" || return 1
 }
 # Один процесс вместо конвейера sha256sum | cut.
 file_hash() {
@@ -243,7 +260,11 @@ restore_asset() {
 ensure_login_assets() {
   local name backup hash cur_palette assets=$m_assets new='{}' need=0
 
-  (( ${WALLPAPER_COLORS_SKIP_LOGIN_ASSETS:-0} == 0 )) || return 0
+  # Переключатель из окружения; не подставляем его в арифметику — нечисловое
+  # значение даёт syntax error, а не предсказуемый «пропустить/не пропустить».
+  local skip=${WALLPAPER_COLORS_SKIP_LOGIN_ASSETS:-0}
+  [[ $skip =~ ^[01]$ ]] || skip=0
+  (( skip == 0 )) || return 0
   if ! command -v magick >/dev/null 2>&1; then
     check_dep magick >/dev/null 2>&1 || true
     return 0
@@ -320,15 +341,17 @@ mode_for() {
   jq -rRs -f "$here/mode.jq" <"$srcfile"
 }
 
-# Кэш привязан к самому файлу обоев: mtime и размер ловят перезапись, а
-# dev:inode — замену файла с сохранёнными mtime/размером (например, cp -p).
+# Кэш привязан к самому файлу обоев: наносекундный mtime и размер ловят
+# перезапись, а dev:inode — замену файла с сохранёнными метаданными (cp -p).
 image_meta() {
   local meta
-  if ! meta=$(stat -Lc '%Y %s %d:%i' -- "$image" 2>/dev/null); then
+  # %y (наносекунды) ловит перезапись того же файла внутри одной секунды —
+  # секундного %Y недостаточно, когда обои меняют «на месте» тем же размером.
+  if ! meta=$(stat -Lc '%y|%s|%d:%i' -- "$image" 2>/dev/null); then
     fail "could not inspect the wallpaper"
     return 1
   fi
-  read -r mtime size ident <<<"$meta"
+  IFS='|' read -r mtime_ns size ident <<<"$meta"
 }
 
 # matugen открывает файл как image и падает на .mp4. Для видео-обоев берём
@@ -401,10 +424,10 @@ cache_read() {
   local out=$work/cache.txt
   local -a rec=()
   [[ -f $cache ]] || return 1
-  jq -r --arg i "$image" --arg id "$ident" --argjson mt "$mtime" --argjson sz "$size" \
+  jq -r --arg i "$image" --arg id "$ident" --arg mt "$mtime_ns" --argjson sz "$size" \
     --argjson sc "$cache_schema" '
     select(.schema == $sc and .image == $i and .ident == $id and
-           .mtime == $mt and .size == $sz
+           .mtime_ns == $mt and .size == $sz
            and (.sources | type) == "array" and (.sources | length) > 0
            and (.palettes | length) == (.sources | length)
            and (.colors | length) == (.sources | length))
@@ -550,10 +573,10 @@ publish_cache() {
   fi
   jq -n --arg t "$theme" --arg i "$image" --arg id "$ident" --arg m "$mode" \
     --argjson sc "$cache_schema" \
-    --argjson mt "$mtime" --argjson sz "$size" --argjson a "$idx" \
+    --arg mt "$mtime_ns" --argjson sz "$size" --argjson a "$idx" \
     --argjson src "$sources_json" --argjson pal "$palettes_json" \
     --argjson c "$colors_json" \
-    '{schema:$sc, theme:$t, image:$i, ident:$id, mtime:$mt, size:$sz, mode:$m, active:$a,
+    '{schema:$sc, theme:$t, image:$i, ident:$id, mtime_ns:$mt, size:$sz, mode:$m, active:$a,
       locked:false, sources:$src, palettes:$pal, colors:$c}' \
     >"$work/sources.json" || return 1
   mv -f "$work/sources.json" "$cache"
@@ -572,7 +595,7 @@ sync_locked() {
   managed_load || return 1
   before_assets=$m_assets
   newhash=$m_hash
-  idx=$(active_index)
+  idx=$(active_index) || return 1
   (( idx >= 0 )) || idx=0
   if ! palette=$(jq -r --argjson i "$idx" '.[$i] // empty' <<<"$palettes_json"); then
     fail "matugen palette generation failed"
@@ -715,7 +738,7 @@ pick() {
   # Снимаем off только после успешной записи выбора: при ошибке jq тема
   # останется в прежнем состоянии, а не потеряет и выбор, и пометку off.
   if is_off; then
-    grep -vxF "$theme" "$off" >"$work/off" || true
+    grep -vxF -- "$theme" "$off" >"$work/off" || true
     mv -f "$work/off" "$off"
   fi
   idx_hint=$n
