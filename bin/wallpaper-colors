@@ -8,7 +8,6 @@ source "$here/common.sh"
 state=$STATE_DIR
 cur=$CURRENT_DIR
 themes=$THEMES_DIR
-assets_bin=$here/login-assets
 picks=$state/picks.json
 off=$state/off
 modef=$state/mode
@@ -53,10 +52,6 @@ idx_hint=
 m_present=0
 m_backup=
 m_hash=
-m_assets='{}'
-# Хэш colors.toml, с которого сгенерированы unlock.png/preview-unlock.png.
-# Позволяет отличить «ассеты устарели» от «ассеты просто ещё не опубликованы».
-m_asset_palette=
 managed_ready=0
 
 cleanup() {
@@ -170,33 +165,27 @@ managed_load() {
   m_present=0
   m_backup=
   m_hash=
-  m_assets='{}'
-  m_asset_palette=
   managed_ready=1
   [[ -f $managed ]] || return 0
   rec=$(jq -r --arg t "$theme" \
-    'if has($t) then "1", (.[$t].backup // ""), (.[$t].hash // ""),
-       ((.[$t].assets // {}) | tojson), (.[$t].asset_palette // "")
-     else "0", "", "", "{}", "" end' \
+    'if has($t) then "1", (.[$t].backup // ""), (.[$t].hash // "")
+     else "0", "", "" end' \
     "$managed") || return 1
-  mapfile -t -n 5 f <<<"$rec"
+  mapfile -t -n 3 f <<<"$rec"
   m_present=${f[0]:-0}
   m_backup=${f[1]:-}
   m_hash=${f[2]:-}
-  m_assets=${f[3]:-'{}'}
-  m_asset_palette=${f[4]:-}
   return 0
 }
 set_managed() {
-  local backup=$1 hash=$2 assets=${3:-$m_assets}
+  local backup=$1 hash=$2
   if (( ! managed_ready )); then managed_load || return 1; fi
   # Указатель на исходный файл не перезаписываем: новые бэкапы — это лишь
   # страховки от ручных правок, а reset/uninstall должны вернуть состояние
   # до первой перекраски. $m_backup прочитан managed_load.
   [[ -n $m_backup ]] && backup=$m_backup
   jq --arg t "$theme" --arg b "$backup" --arg h "$hash" --arg i "$image" \
-    --arg ap "$m_asset_palette" --argjson a "$assets" \
-    '.[$t] = {backup:$b, hash:$h, image:$i, assets:$a, asset_palette:$ap}' \
+    '.[$t] = {backup:$b, hash:$h, image:$i}' \
     "$managed" >"$work/managed.json" || return 1
   mv -f "$work/managed.json" "$managed" || return 1
 }
@@ -210,8 +199,6 @@ file_hash() {
   out=$(sha256sum -- "$1") || return 1
   printf '%s\n' "${out%% *}"
 }
-
-asset_backup() { jq -r --arg n "$1" '.[$n].backup // ""' <<<"$m_assets"; }
 
 # managed.json хранит абсолютные пути бэкапов. Если каталог state переносили
 # (например, при смене id плагина), файл остаётся в новом state/backups под тем
@@ -237,90 +224,6 @@ plugin_palette_backup() {
   [[ -f $backup && -f $current ]] || return 1
   diff -q <(grep -v '^[[:space:]]*accent[[:space:]]*=' "$backup") \
           <(grep -v '^[[:space:]]*accent[[:space:]]*=' "$current") >/dev/null 2>&1
-}
-
-asset_hash() { jq -r --arg n "$1" '.[$n].hash // ""' <<<"$m_assets"; }
-
-restore_asset() {
-  local name=$1 backup=$2 target=$themes/$theme/$name tmp
-  if [[ -n $backup ]]; then
-    tmp=$(mktemp "$themes/$theme/.asset.XXXXXX") || return 1
-    if ! cp -f -- "$backup" "$tmp" || ! mv -f "$tmp" "$target"; then
-      rm -f -- "$tmp"
-      return 1
-    fi
-  elif [[ -f $target ]]; then
-    rm -f -- "$target" || return 1
-  fi
-}
-
-# Ассеты логина — дополнительная поверхность: без magick палитра работает как
-# раньше. При изменении палитры кладём в оверлей unlock.png и preview-unlock.png
-# и заполняем $m_assets, чтобы reset/uninstall знали, что им принадлежат файлы.
-ensure_login_assets() {
-  local name backup hash cur_palette assets=$m_assets new='{}' need=0
-
-  # Переключатель из окружения; не подставляем его в арифметику — нечисловое
-  # значение даёт syntax error, а не предсказуемый «пропустить/не пропустить».
-  local skip=${WALLPAPER_COLORS_SKIP_LOGIN_ASSETS:-0}
-  [[ $skip =~ ^[01]$ ]] || skip=0
-  (( skip == 0 )) || return 0
-  if ! command -v magick >/dev/null 2>&1; then
-    check_dep magick >/dev/null 2>&1 || true
-    return 0
-  fi
-
-  for name in unlock.png preview-unlock.png; do
-    hash=$(asset_hash "$name")
-    if [[ ! -f $themes/$theme/$name || -z $hash ]] ||
-       [[ $(file_hash "$themes/$theme/$name") != "$hash" ]]; then
-      need=1
-      break
-    fi
-  done
-  # Записи от прежней версии не знают хэш палитры: перегенерируем один раз,
-  # иначе индикатор логина навсегда останется на mtime-эвристике.
-  # Главное: хэш должен совпадать с текущей палитрой. Иначе смена акцента
-  # меняет colors.toml, но файлы ассетов остаются прежними — индикатор
-  # «нужно применить» не гаснет даже после пересборки со старым логотипом.
-  if [[ -n $m_asset_palette && -f $themes/$theme/colors.toml ]]; then
-    cur_palette=$(file_hash "$themes/$theme/colors.toml") || cur_palette=
-    [[ $cur_palette == "$m_asset_palette" ]] || need=1
-  else
-    need=1
-  fi
-  (( need )) || return 0
-
-  # Чужой или вручную правленный файл сохраняем до перезаписи: reset/uninstall
-  # должны вернуть именно его. Неизменённые файлы бэкапим повторно не нужно.
-  for name in unlock.png preview-unlock.png; do
-    backup=$(asset_backup "$name")
-    if [[ -z $backup && -f $themes/$theme/$name ]]; then
-      hash=$(asset_hash "$name")
-      if [[ -z $hash ]] || [[ $(file_hash "$themes/$theme/$name") != "$hash" ]]; then
-        backup=$(mktemp "$state/backups/$theme.${name//./_}.XXXXXX")
-        cp -f -- "$themes/$theme/$name" "$backup" || { fail "could not back up $name"; return 1; }
-      fi
-    fi
-    assets=$(jq --arg n "$name" --arg b "$backup" '.[$n].backup = $b' <<<"$assets") || return 1
-  done
-
-  "$assets_bin" "$themes/$theme/colors.toml" "$themes/$theme" || {
-    fail "could not generate login assets"
-    return 1
-  }
-
-  for name in unlock.png preview-unlock.png; do
-    hash=$(file_hash "$themes/$theme/$name") || return 1
-    backup=$(jq -r --arg n "$name" '.[$n].backup // ""' <<<"$assets") || return 1
-    new=$(jq --arg n "$name" --arg b "$backup" --arg h "$hash" \
-      '.[$n] = {backup:$b, hash:$h}' <<<"$new") || return 1
-  done
-  m_assets=$new
-  # Фиксируем палитру, из которой получены ассеты: по ней индикатор отличит
-  # «ассеты устарели» от «ассеты уже актуальны, но не опубликованы в Plymouth».
-  m_asset_palette=$(file_hash "$themes/$theme/colors.toml") || return 1
-  return 0
 }
 
 reapply() {
@@ -591,9 +494,8 @@ sync_locked() {
     ensure_cache || return 1
   fi
 
-  local target idx palette backup prevhash before_assets newhash need_manage=0 assets_failed=0
+  local target idx palette backup prevhash newhash need_manage=0
   managed_load || return 1
-  before_assets=$m_assets
   newhash=$m_hash
   idx=$(active_index) || return 1
   (( idx >= 0 )) || idx=0
@@ -624,7 +526,7 @@ sync_locked() {
   fi
 
   if printf '%s\n' "$palette" | cmp -s - "$target"; then
-    : # палитра не изменилась — возможно, изменились только ассеты логина
+    : # палитра не изменилась
   else
     tmp=$(mktemp "$themes/$theme/.colors.XXXXXX")
     printf '%s\n' "$palette" >"$tmp"
@@ -633,12 +535,8 @@ sync_locked() {
     need_manage=1
   fi
 
-  # Ассеты логина — дополнительная поверхность. Их сбой не отменяет уже
-  # записанную палитру: причина остаётся в last-error и видна в панели.
-  ensure_login_assets || assets_failed=1
-  [[ $m_assets == "$before_assets" ]] || need_manage=1
   if (( need_manage )); then
-    set_managed "$backup" "$newhash" "$m_assets" || return 1
+    set_managed "$backup" "$newhash" || return 1
   fi
 
   # Прошлое применение могло не дойти до current/theme: повторяем и после
@@ -651,8 +549,7 @@ sync_locked() {
   fi
 
   publish_cache "$idx" || return 1
-  # При сбое ассетов last-error не трогаем: ошибка должна дойти до панели.
-  (( assets_failed )) || clear_error
+  clear_error
 }
 
 sync() { lock_and_read && sync_locked; }
@@ -677,29 +574,8 @@ sources_locked() {
       last_error=${err_lines[${#err_lines[@]}-1]}
     fi
   fi
-  # Признак «ассеты логина нужно применить заново». Главный критерий — хэш
-  # палитры, с которой ассеты сгенерированы: он ловит и смену акцента, и
-  # сорванную генерацию (файл остался прежним). mtime нужен только тогда,
-  # когда палитра та же, но ассеты ещё не опубликованы в Plymouth.
-  local login_pending=false asset=$themes/$theme/unlock.png
-  local plymouth_logo=${PLYMOUTH_THEME_DIR:-/usr/share/plymouth/themes/omarchy}/logo.png
-  local asset_palette= cur_palette= asset_mt= plymouth_mt=
-  managed_load || return 1
-  asset_palette=$m_asset_palette
-  if [[ -f $asset ]]; then
-    login_pending=true
-    if [[ -f $themes/$theme/colors.toml ]]; then
-      cur_palette=$(file_hash "$themes/$theme/colors.toml") || cur_palette=
-      # Пустой хэш — запись от старой версии плагина: остаётся только mtime.
-      if [[ -z $asset_palette || $cur_palette == "$asset_palette" ]]; then
-        asset_mt=$(stat -Lc %Y -- "$asset" 2>/dev/null || printf '0\n')
-        plymouth_mt=$(stat -Lc %Y -- "$plymouth_logo" 2>/dev/null || printf '0\n')
-        if (( plymouth_mt >= asset_mt )); then login_pending=false; fi
-      fi
-    fi
-  fi
-  jq -c --arg le "$last_error" --argjson lp "$login_pending" \
-    '{theme,image,mode,active,colors,locked,last_error:$le,login_pending:$lp}' "$cache"
+  jq -c --arg le "$last_error" \
+    '{theme,image,mode,active,colors,locked,last_error:$le}' "$cache"
 }
 
 sources() { lock_and_read && sources_locked; }
@@ -748,7 +624,7 @@ pick() {
 reset() {
   lock_and_read || return 1
 
-  local managed_theme=0 backup= target=$themes/$theme/colors.toml prevhash safety name abackup source stock use_stock=0
+  local managed_theme=0 backup= target=$themes/$theme/colors.toml prevhash safety source stock use_stock=0
   managed_load || return 1
   if [[ $m_present == 1 ]]; then
     managed_theme=1
@@ -758,20 +634,11 @@ reset() {
        { [[ -z $backup ]] || plugin_palette_backup "$backup" "$target"; }; then
       use_stock=1
     fi
-    # Проверяем бэкапы до любых изменений: иначе reset оставит тему в off,
-    # не сумев вернуть исходные файлы. При стоковой теме файлы уже проверены.
-    if (( ! use_stock )); then
-      if [[ -n $backup && ! -f $backup ]]; then
-        fail "backup for '$theme' is missing: $backup"
-        return 1
-      fi
-      for name in unlock.png preview-unlock.png; do
-        abackup=$(resolve_backup "$(asset_backup "$name")")
-        if [[ -n $abackup && ! -f $abackup ]]; then
-          fail "backup for '$theme/$name' is missing: $abackup"
-          return 1
-        fi
-      done
+    # Проверяем бэкап до любых изменений: иначе reset оставит тему в off,
+    # не сумев вернуть исходный файл. При стоковой теме файл уже проверен.
+    if (( ! use_stock )) && [[ -n $backup && ! -f $backup ]]; then
+      fail "backup for '$theme' is missing: $backup"
+      return 1
     fi
   fi
 
@@ -798,28 +665,15 @@ reset() {
     elif [[ -f $target ]]; then
       rm -f "$target"
     fi
-    for name in unlock.png preview-unlock.png; do
-      if (( use_stock )); then
-        abackup=$stock/$name
-        [[ -f $abackup ]] || abackup=
-      else
-        abackup=$(resolve_backup "$(asset_backup "$name")")
-      fi
-      restore_asset "$name" "$abackup" || {
-        fail "could not restore $name"
-        return 1
-      }
-    done
     rmdir --ignore-fail-on-non-empty "$themes/$theme" 2>/dev/null || true
     # Сначала применяем тему, и только при успехе фиксируем сброс: иначе off
     # заблокирует повторный sync, а current/theme останется с прежней палитрой.
+    # Стоковый `omarchy theme set` сам обновляет цвета экрана входа и boot
+    # splash из colors.toml — отдельной пересборки плагину делать не нужно.
     if ! reapply; then
       fail "could not refresh the active theme"
       return 1
     fi
-    # Пересборку логина запускает только явная кнопка «Применить акцент» и
-    # uninstall: «Тема по умолчанию» возвращает стоковые ассеты в оверлей,
-    # но не трогает Plymouth/SDDM без подтверждения пользователя.
   fi
 
   if ! is_off; then

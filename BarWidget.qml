@@ -20,8 +20,6 @@ Panel {
   // Как и в Service.qml, путь строится только из HOME: env-переопределение
   // не читается, чтобы вотчеры не следили за непроверенным каталогом.
   readonly property string stateDir: Quickshell.env("HOME") + "/.local/state/omarchy/io.github.kichcloud.omarchy-accent"
-  readonly property string plymouthLogo: String(Quickshell.env("PLYMOUTH_THEME_DIR") ||
-    "/usr/share/plymouth/themes/omarchy") + "/logo.png"
 
   property var colors: []
   property string theme: ""
@@ -30,12 +28,10 @@ Panel {
   property bool locked: false
   property bool loading: false
   property bool applying: false
-  property bool loginConfirm: false
   property string error: ""
   // Ошибка из state/last-error: её пишет sync, а не чтение панели. Отдельное
   // свойство, чтобы stderr Processes и persistent error не перетирали друг друга.
   property string stateError: ""
-  property bool loginPending: false
 
   readonly property var rows: [{ index: -1, name: strings.t("default"), color: "" }].concat(
     root.colors.map(function(c, i) {
@@ -60,8 +56,8 @@ Panel {
     sourcesProc.running = true
   }
 
-  // Индикатор логина и последняя ошибка меняются не только при открытии панели:
-  // Apply пересобирает Plymouth, фоновый sync обновляет managed.json/last-error.
+  // Последняя ошибка и настройки меняются не только при открытии панели:
+  // фоновый sync обновляет managed.json/last-error и sources.json.
   // Следим за этими файлами и перечитываем состояние, пока панель открыта.
   // Небольшой дебаунс склеивает несколько событий от одной операции.
   Timer {
@@ -97,14 +93,6 @@ Panel {
     printErrors: false
     onFileChanged: root.watchStatus()
   }
-  FileView {
-    path: root.plymouthLogo
-    preload: false
-    watchChanges: true
-    printErrors: false
-    onFileChanged: root.watchStatus()
-  }
-
   function run(proc, args) {
     root.applying = true; root.error = ""
     proc.command = [root.bin].concat(args); proc.running = true
@@ -124,30 +112,6 @@ Panel {
   }
   function setMode(m) { if (!setModeProc.running && !root.locked && root.mode !== m) run(setModeProc, ["mode", m]) }
 
-  // Применение логина — редкая и тяжёлая операция: штатный вызов пересобирает
-  // initramfs. Два нажатия и плавающий терминал со стоковым UI не дают сделать
-  // это случайно. sudo не настраиваем: пароль запрашивает сама Omarchy.
-  function applyLogin() {
-    var t = String(root.theme || "")
-    if (!t || !/^[A-Za-z0-9._-]+$/.test(t) || root.locked || root.applying) return
-    if (!root.loginConfirm) {
-      root.loginConfirm = true
-      confirmTimer.restart()
-      return
-    }
-    root.loginConfirm = false
-    confirmTimer.stop()
-    var cmd = "omarchy-launch-floating-terminal-with-presentation omarchy-plymouth-set-by-theme " + Util.shellQuote(t)
-    if (root.bar && typeof root.bar.run === "function") root.bar.run(cmd)
-    else Util.execDetached(cmd)
-  }
-
-  Timer {
-    id: confirmTimer
-    interval: 5000
-    onTriggered: root.loginConfirm = false
-  }
-
   onOpenedChanged: if (opened) refresh()
 
   Process {
@@ -163,7 +127,6 @@ Panel {
           root.locked = r.locked; root.active = r.active
           root.error = ""
           root.stateError = String(r.last_error || "")
-          root.loginPending = r.login_pending === true
         } catch (e) { root.error = strings.t("error.colors") }
       }
     }
@@ -272,36 +235,6 @@ Panel {
               onClicked: root.setMode(modelData.id)
             }
           }
-        }
-      }
-
-      PanelSectionHeader { text: strings.t("login"); foreground: root.fg; fontFamily: root.fontFamily }
-      Rectangle {
-        width: col.width; height: Style.space(32); radius: Style.cornerRadius
-        color: root.loginConfirm ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, .14) : "transparent"
-        border.width: 1; border.color: root.fg
-        opacity: (root.locked || root.applying || !root.theme) ? .4 : 1
-        T {
-          anchors.centerIn: parent
-          width: parent.width - Style.space(16)
-          horizontalAlignment: Text.AlignHCenter
-          elide: Text.ElideRight
-          text: root.loginConfirm ? strings.t("login.confirm") : strings.t("login.apply")
-          font.pixelSize: Style.font.bodySmall; font.bold: root.loginConfirm
-        }
-        // Точка: ассеты в оверлее новее опубликованных в Plymouth/SDDM.
-        Rectangle {
-          anchors.top: parent.top; anchors.right: parent.right
-          anchors.topMargin: Style.space(4); anchors.rightMargin: Style.space(6)
-          width: Style.space(6); height: width; radius: width / 2
-          color: Commons.Color.urgent
-          visible: root.loginPending
-        }
-        MouseArea {
-          anchors.fill: parent; hoverEnabled: true
-          enabled: !root.locked && !root.applying && root.theme !== ""
-          cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-          onClicked: root.applyLogin()
         }
       }
 

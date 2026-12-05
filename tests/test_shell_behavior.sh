@@ -194,7 +194,12 @@ check 'state каталог переименован' \
   grep -q 'PLUGIN_STATE_NAME=io.github.kichcloud.omarchy-accent' "$ROOT/bin/common.sh"
 check 'BarWidget следит за managed.json' grep -q 'stateDir + "/managed.json"' "$ROOT/BarWidget.qml"
 check 'BarWidget следит за last-error' grep -q 'stateDir + "/last-error"' "$ROOT/BarWidget.qml"
-check 'BarWidget следит за Plymouth' grep -q 'plymouthLogo' "$ROOT/BarWidget.qml"
+check 'BarWidget не следит за Plymouth' \
+  bash -c '! grep -q "plymouthLogo" "$1"' _ "$ROOT/BarWidget.qml"
+# `Style` и `Util` приходят из неалиасированного импорта qs.Commons: удаление
+# этого импорта вместе с Util ломает всю разметку панели (Style is not defined).
+check 'BarWidget сохраняет импорт qs.Commons' \
+  grep -qx 'import qs.Commons' "$ROOT/BarWidget.qml"
 check 'BarWidget обновляет статус без переоткрытия' grep -q 'onFileChanged: root.watchStatus()' "$ROOT/BarWidget.qml"
 write_omarchy_stub
 $BIN/wallpaper-colors sync >/dev/null
@@ -335,23 +340,20 @@ check 'временные файлы не остались' test -z "$(find "$ST
 STOCK=$TMP/share/omarchy/themes/wallpaper-glass
 mkdir -p "$STOCK"
 printf 'stock palette\naccent = "#7fbbb3"\n' >"$STOCK/colors.toml"
-printf 'stock unlock\n' >"$STOCK/unlock.png"
-printf 'stock preview\n' >"$STOCK/preview-unlock.png"
 printf 'mode = "dark"\naccent = "#b2c5ff"\nbackground = "#151e33"\n' \
   >"$THEMES/wallpaper-glass/colors.toml"
 dirty=$(mktemp "$STATE/backups/wallpaper-glass.dirty.XXXXXX.toml")
 printf 'mode = "dark"\naccent = "#00FF00"\nbackground = "#151e33"\n' >"$dirty"
 jq -n --arg b "$dirty" \
-  '{"wallpaper-glass": {backup:$b, hash:"", image:"", assets:{}, asset_palette:""}}' \
+  '{"wallpaper-glass": {backup:$b, hash:"", image:""}}' \
   >"$STATE/managed.json"
 : >"$LOG"
 OMARCHY_PATH="$TMP/share/omarchy" $BIN/wallpaper-colors reset >/dev/null 2>&1
 check 'reset вернул стоковую палитру' grep -q 'stock palette' "$THEMES/wallpaper-glass/colors.toml"
 check 'reset убрал зелёный акцент' eq "$(grep -c '#00FF00' "$THEMES/wallpaper-glass/colors.toml" || true)" 0
-check 'reset вернул стоковый unlock.png' grep -q 'stock unlock' "$THEMES/wallpaper-glass/unlock.png"
-check 'reset вернул стоковый preview-unlock.png' grep -q 'stock preview' "$THEMES/wallpaper-glass/preview-unlock.png"
+check 'reset применил тему стоковой командой' grep -q 'omarchy theme set wallpaper-glass' "$LOG"
 check 'reset не запускает пересборку логина' \
-  bash -c '! grep -q "floating-terminal omarchy-plymouth-set-by-theme" "$1"' _ "$LOG"
+  bash -c '! grep -q "floating-terminal" "$1"' _ "$LOG"
 
 # --- безопасность: защита от симлинков в state и от унаследованных переменных ---
 rm -f "$STATE/off" "$STATE/last-error"

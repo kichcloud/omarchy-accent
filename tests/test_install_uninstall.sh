@@ -104,7 +104,7 @@ mkdir -p "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
 
 # Запись о теме без исходного colors.toml: пустой backup не должен сдвигать
 # поля при разборе managed.json (таб — пробельный символ IFS).
-jq '."empty-theme" = {backup: "", assets: {}}' "$STATE/managed.json" >"$TMP/managed.empty.json"
+jq '."empty-theme" = {backup: "", hash: "", image: ""}' "$STATE/managed.json" >"$TMP/managed.empty.json"
 mv "$TMP/managed.empty.json" "$STATE/managed.json"
 set +e
 out=$("$STATE/uninstall.sh" 2>&1)
@@ -164,15 +164,13 @@ check 'свой каталог через переменную не пишет �
   bash -c '! grep -qiE "refusing|marker|missing" <<<"$1"' _ "$out"
 rm -f "$HOME_DIR/.sentinel"
 
-# --- возврат к стоковой теме и пересборка логина ---
+# --- возврат к стоковой теме ---
 # Бэкап от предыдущей генерации: та же палитра, но зелёный accent. Такой
 # бэкап — не оригинальная тема: при uninstall берём стоковую тему и логин.
 "$BIN/install" >/dev/null 2>&1 || { echo "reinstall for stock test failed"; exit 1; }
 STOCK=$TMP/share/omarchy/themes/wallpaper-glass
 mkdir -p "$STOCK"
 printf 'stock palette\naccent = "#7fbbb3"\n' >"$STOCK/colors.toml"
-printf 'stock unlock\n' >"$STOCK/unlock.png"
-printf 'stock preview\n' >"$STOCK/preview-unlock.png"
 
 dirty=$(mktemp "$STATE/backups/wallpaper-glass.dirty.XXXXXX.toml")
 grep -v '^[[:space:]]*accent[[:space:]]*=' "$THEMES/wallpaper-glass/colors.toml" >"$dirty"
@@ -186,15 +184,9 @@ rm -rf "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
 OMARCHY_PATH="$TMP/share/omarchy" "$STATE/uninstall.sh" --on-unload >/dev/null 2>&1
 check 'uninstall вернул стоковую палитру' grep -q 'stock palette' "$THEMES/wallpaper-glass/colors.toml"
 check 'uninstall убрал зелёный акцент' eq "$(grep -c '#00FF00' "$THEMES/wallpaper-glass/colors.toml" || true)" 0
-check 'uninstall вернул стоковый unlock.png' grep -q 'stock unlock' "$THEMES/wallpaper-glass/unlock.png"
-check 'uninstall вернул стоковый preview-unlock.png' grep -q 'stock preview' "$THEMES/wallpaper-glass/preview-unlock.png"
 check 'uninstall применил тему' grep -q 'omarchy theme set wallpaper-glass' "$LOG"
-for _ in $(seq 1 20); do
-  grep -q 'floating-terminal omarchy-plymouth-set-by-theme wallpaper-glass' "$LOG" && break
-  sleep 0.05
-done
-check 'uninstall запустил пересборку логина' \
-  grep -q 'floating-terminal omarchy-plymouth-set-by-theme wallpaper-glass' "$LOG"
+check 'uninstall не запускает пересборку логина' \
+  bash -c '! grep -q "floating-terminal" "$1"' _ "$LOG"
 
 # --- безопасность: ожидаемый state — симлинк на каталог другого плагина ---
 # Старый код каноникализовал и ожидаемый, и переданный пути через realpath -m,
@@ -275,7 +267,7 @@ check 'цель last-error при отказе не урезана' grep -q 'uni
 mv "$TMP/iv.keep" "$STATE/install-version"
 rm -f "$STATE/last-error"
 
-jq -n '{"bad theme": {backup:"", hash:"", image:"", assets:{}, asset_palette:""}}' \
+jq -n '{"bad theme": {backup:"", hash:"", image:""}}' \
   >"$STATE/managed.json"
 set +e
 out=$(bash "$STATE/uninstall.sh" 2>&1)

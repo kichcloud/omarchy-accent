@@ -61,10 +61,16 @@ rm -f "$STATE/picks.json"
 check 'имя темы с ведущим минусом отвергается' \
   bash -c 'source "$1/bin/common.sh"; ! valid_theme_name "-n"' _ "$ROOT"
 
-# --- нечисловой переключатель ассетов не ломает bash ---
-WALLPAPER_COLORS_SKIP_LOGIN_ASSETS=junk "$BIN/wallpaper-colors" sources >/dev/null 2>"$TMP/skip.err" || true
-check 'нечисловой SKIP_LOGIN_ASSETS не даёт syntax error' \
-  bash -c '! grep -q "syntax error" "$1"' _ "$TMP/skip.err"
+# --- больше нет устаревшей логин-надстройки (Omarchy 4.6) ---
+check 'нет генератора ассетов логина' test ! -e "$BIN/login-assets"
+check 'нет теста ассетов логина' test ! -e "$ROOT/tests/test_login_assets.sh"
+check 'нет вызова omarchy-plymouth-set-by-theme' \
+  bash -c '! grep -qs "omarchy-plymouth-set-by-theme" "$1/bin/wallpaper-colors" \
+     "$1/bin/uninstall" "$1/BarWidget.qml" "$1/Service.qml"' _ "$ROOT"
+check 'sources не отдаёт login_pending' \
+  bash -c '! grep -qs "login_pending" "$1/bin/wallpaper-colors"' _ "$ROOT"
+check 'managed.json не хранит asset_palette' \
+  bash -c '! grep -qs "asset_palette" "$1/bin/wallpaper-colors"' _ "$ROOT"
 
 # --- перезапись обоев в ту же секунду инвалидирует кэш ---
 : >"$MATUGEN_LOG"

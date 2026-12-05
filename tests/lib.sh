@@ -96,13 +96,6 @@ exit 0
 SH
   chmod +x "$STUBS/omarchy-notification-send"
 
-  cat >"$STUBS/omarchy-launch-floating-terminal-with-presentation" <<'SH'
-#!/bin/sh
-echo "floating-terminal $*" >>"$LOG"
-exit 0
-SH
-  chmod +x "$STUBS/omarchy-launch-floating-terminal-with-presentation"
-
   cat >"$STUBS/matugen" <<'PY'
 #!/usr/bin/env python3
 import json
@@ -160,7 +153,6 @@ PY
   export HOME="$HOME_DIR" PATH="$STUBS:$PATH" LOG \
          MATUGEN_LOG="$TMP/matugen.log" \
          WALLPAPER_COLORS_SKIP_TOOLS=1 \
-         WALLPAPER_COLORS_SKIP_LOGIN_ASSETS=1 \
          XDG_CONFIG_HOME="$HOME_DIR/.config" \
          XDG_STATE_HOME="$HOME_DIR/.local/state" XDG_RUNTIME_DIR="$RUNTIME"
   [[ $HOME == "$HOME_DIR" && $XDG_CONFIG_HOME == "$HOME_DIR/.config" ]] || {

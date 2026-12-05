@@ -25,10 +25,11 @@
 - **Выбор акцента и режима.** Кружки в панели выбирают цвет, «Тема по
   умолчанию» снимает перекраску, `Авто / Тёмная / Светлая` фиксируют палитру.
   Авто определяется по яркости исходных цветов обоев.
-- **Экран логина.** При наличии `magick` генерируются `unlock.png` и
-  `preview-unlock.png`. Кнопка применяет их стоковой командой
-  `omarchy-plymouth-set-by-theme` к Plymouth и SDDM. Точка на кнопке означает,
-  что ассеты нужно применить заново.
+- **Экран логина и boot splash.** Отдельных тем логина больше нет: в Omarchy
+  4.6 `omarchy theme set` сам записывает цвета текущей палитры в
+  `/var/lib/omarchy/login/colors` и на ESP. Плагин меняет `colors.toml` в
+  пользовательском оверлее и применяет тему штатной командой — экран входа
+  следует акценту автоматически, без кнопки и без прав root со стороны плагина.
 - **Надёжная работа.** `FileView` для правок файлов и лёгкий опрос отпечатка
   обоев для подмены симлинка (`ln -nsf` не даёт события `FileView`), `flock` для
   состояния, таймауты на внешние команды, ретрай после сбоя, миграции и
@@ -53,11 +54,9 @@ ID плагина — `io.github.kichcloud.omarchy-accent`. Если у вас �
 выполните команду выше.
 
 Нужны `matugen`, `jq`, `flock`, `sha256sum`, `timeout`, `bash`, `stat`
-(из `coreutils`). Две опциональные зависимости: `magick` (ImageMagick) —
-только для ассетов экрана логина; `ffmpegthumbnailer` (или `ffmpeg` с
-`ffprobe`) — только для видео-обоев. Без них основные возможности работают
-как раньше, а предупреждение показывается один раз. Python и сборочные
-зависимости не нужны.
+(из `coreutils`). Опциональная зависимость — `ffmpegthumbnailer` (или `ffmpeg`
+с `ffprobe`) только для видео-обоев; без неё основные возможности работают как
+ранее. ImageMagick, Python и сборочные зависимости не нужны.
 
 ## Использование
 
@@ -65,30 +64,33 @@ ID плагина — `io.github.kichcloud.omarchy-accent`. Если у вас �
 
 - кружки — доступные акценты, первый соответствует цвету обоев;
 - «Тема по умолчанию» — удаляет оверлей и возвращает цвета темы;
-- `Авто / Тёмная / Светлая` — режим палитры;
-- «Применить акцент» — два нажатия (второе подтверждает пересборку initramfs)
-  открывают плавающий терминал со стоковой командой. Пароль запрашивает
-  Omarchy: плагин не добавляет своих правил `NOPASSWD`.
+- `Авто / Тёмная / Светлая` — режим палитры.
 
-Для темы из git-репозитория перекраска отключена. Экран блокировки отдельной
-кнопки не требует — он часть Quickshell и получает цвета через IPC.
+Для темы из git-репозитория перекраска отключена. Экран блокировки и экран
+входа отдельных кнопок не требуют: первый получает цвета через IPC, второй —
+из палитры темы при штатном `omarchy theme set`.
 
 ## Как это работает
 
 `omarchy theme set` сначала применяет стоковую тему, затем накладывает файлы
-из `~/.config/omarchy/themes/<slug>/`. Плагин пишет туда `colors.toml`, а при
-`magick` — ещё `unlock.png` и `preview-unlock.png`. Сервис следит за
-`current/theme.name` через `FileView`, а подмену симлинка
+из `~/.config/omarchy/themes/<slug>/`. Плагин пишет туда только `colors.toml`.
+Сервис следит за `current/theme.name` через `FileView`, а подмену симлинка
 `current/background` ловит опросом `stat -L` (mtime, размер, inode): `FileView`
 за симлинком видит разрешённый файл и пропускает `ln -nsf`. Содержимое обоев в
 память shell не читается. При смене файла пересобирается кэш, при смене
 режима — только палитры. Переприменение темы идёт с
 `OMARCHY_THEME_SKIP_BACKGROUND=1`, чтобы не сбрасывать обои пользователя.
 
-Индикатор логина сравнивает хэш палитры, с которой сгенерированы ассеты
-(`managed.json: asset_palette`), с текущим `colors.toml`, а затем mtime оверлея
-и Plymouth `logo.png`. Пока панель открыта, `FileView` обновляет индикатор без
-переоткрытия.
+Тот же вызов `omarchy theme set` запускает штатный `omarchy-theme-set-splash`:
+он берёт `accent`, `background`, `foreground`, `red` из активной палитры и
+пишет четыре цвета в `/var/lib/omarchy/login/colors` и на ESP. boot splash и
+экран входа читают этот файл через `SplashColors.qml`. Плагин не пишет в
+`/var/lib`, на ESP и не добавляет правил sudo: всё делает стоковая цепочка
+Omarchy.
+
+После обновления с версий, которые создавали `unlock.png` и
+`preview-unlock.png` в оверлее темы, эти файлы остаются, но больше никем не
+читаются — их можно удалить вручную.
 
 ## Удаление
 
@@ -99,9 +101,10 @@ omarchy plugin remove io.github.kichcloud.omarchy-accent
 У плагинов Omarchy нет хуков удаления: команда сначала выключает плагин и
 выгружает сервис, затем удаляет каталог. При выгрузке сервис запускает
 копию `uninstall.sh` из state — она переживает удаление каталога. Скрипт
-проверяет через `omarchy-shell shell listPlugins`, что плагин действительно
-выключен, и ничего не трогает при выходе из сессии. `omarchy plugin disable`
-делает то же, но оставляет каталог плагина.
+дожидается исчезновения каталога плагина: при выходе из сессии каталог остаётся
+на месте, и тема не трогается. Проверять `listPlugins.enabled` нельзя — для
+bar-widget это всего лишь наличие entry в баре. `omarchy plugin disable`
+поступает так же, но оставляет каталог плагина.
 
 Если восстановить файл не удалось, состояние сохраняется, причина пишется в
 `last-error`. Если плагин установлен копией каталога, а не git-URL, штатная
@@ -111,8 +114,8 @@ omarchy plugin remove io.github.kichcloud.omarchy-accent
 ## Состояние
 
 `~/.local/state/omarchy/io.github.kichcloud.omarchy-accent/`: `mode`, `off`, `picks.json`,
-`sources.json`, `managed.json` (backup, hash, image, `assets`, `asset_palette`),
-`backups/`, `install-version`, `schema-version`, `last-error`, `missing-*`.
+`sources.json`, `managed.json` (backup, hash, image), `backups/`,
+`install-version`, `schema-version`, `last-error`, `missing-*`.
 
 Путь можно переопределить только переменной `OMARCHY_ACCENT_STATE_DIR`, и только
 на этот же каталог: общий `STATE_DIR` из окружения игнорируется, а при любом
@@ -124,7 +127,6 @@ omarchy plugin remove io.github.kichcloud.omarchy-accent
 ```bash
 bash tests/test_shell_behavior.sh
 bash tests/test_install_uninstall.sh
-bash tests/test_login_assets.sh
 bash tests/test_video_frames.sh
 bash tests/test_hardening.sh
 omarchy plugin validate .
@@ -142,14 +144,13 @@ omarchy plugin validate .
   `io.github.kichcloud.omarchy-accent`; точки входа — `Service.qml` и `BarWidget.qml`.
   По этим именам Omarchy запускает плагин и хранит его настройки.
 - **Имена и пути точек входа.** `Service.qml`, `BarWidget.qml`, `bin/install`,
-  `bin/wallpaper-colors`, `bin/uninstall`, `bin/login-assets`,
-  `bin/colors.jq`, `bin/mode.jq` вызываются по этим путям. При переименовании
-  нужно поправить вызовы в QML и скриптах.
-- **Формат оверлея темы.** Только
-  `~/.config/omarchy/themes/<slug>/{colors.toml,unlock.png,preview-unlock.png}`.
-  Нельзя писать в `/usr/share/omarchy/themes`, `current/theme` напрямую или в
-  `/usr/share/{plymouth,sddm}/themes/omarchy` — это перезапишется при
-  следующем `omarchy theme set`. Все три файла учитываются в `managed.json`.
+  `bin/wallpaper-colors`, `bin/uninstall`, `bin/colors.jq`, `bin/mode.jq`
+  вызываются по этим путям. При переименовании нужно поправить вызовы в QML и
+  скриптах.
+- **Формат оверлея темы.** Только `~/.config/omarchy/themes/<slug>/colors.toml`.
+  Нельзя писать в `/usr/share/omarchy/themes` или `current/theme` напрямую —
+  это перезапишется при следующем `omarchy theme set`. Файл учитывается в
+  `managed.json` и возвращается из бэкапа при reset/uninstall.
 - **Пути состояния Omarchy.** `theme.name` содержит slug темы, `background` —
   ссылку на существующий файл обоев. Имя темы проверяется перед использованием
   как имя каталога.
@@ -157,14 +158,11 @@ omarchy plugin validate .
   самодостаточной и не читать каталог плагина: `omarchy plugin remove`
   удаляет каталог, а очистка идёт уже после. `install` обновляет копию до
   early-exit по версии. При смене формата `sources.json` увеличивайте
-  `cache_schema` (сейчас `2`), иначе старый кэш переиспользуется.
-- **`managed.json: asset_palette`.** Хэш `colors.toml`, с которого сделаны
-  ассеты. Без него индикатор логина не отличит смену акцента от неопубликованных
-  ассетов. Поле заполняется при генерации и восстанавливается старыми записями.
+  `cache_schema` (сейчас `3`), иначе старый кэш переиспользуется.
 - **Очистка при выгрузке.** `Component.onDestruction` в `Service.qml` вызывает
-  `uninstall.sh --on-unload`, а скрипт проверяет, что плагин выключен. Без
-  проверки выход из сессии сбрасывал бы палитру; без вызова после
-  `omarchy plugin remove` остались бы state и оверлеи.
+  `uninstall.sh --on-unload`, а скрипт дожидается исчезновения каталога плагина.
+  Без проверки выход из сессии сбрасывал бы палитру; без вызова после
+  `omarchy plugin remove` остались бы state и оверлей.
 - **Маркер git-темы.** `~/.config/omarchy/themes/<slug>/.git` — сигнал
   «не перекрашивать», в том числе через symlink.
 - **CLI `matugen`.** `matugen image --show-source-colors` для цветов и
@@ -185,10 +183,11 @@ omarchy plugin validate .
   идёт: `reapply` сам переписывает `theme.name`, и это зациклилось бы. Настоящая
   смена темы ловится через `background`. Ретрай после сбоя ограничен тремя
   попытками.
-- **Индикатор логина.** `sources` обязан отдавать `login_pending` и
-  `last_error`; `BarWidget` следит за `managed.json`, `last-error` и
-  `$PLYMOUTH_THEME_DIR/logo.png`. Проверка Plymouth/SDDM идёт только по mtime
-  и хэшу палитры, без запроса прав root и без записи в `/usr/share`.
+- **Экран логина.** `sources` обязан отдавать `last_error`; `BarWidget` следит
+  за `managed.json`, `last-error` и `sources.json`. Цвета входа обновляются
+  стоковым `omarchy theme set` через `omarchy-theme-set-splash`; плагин не
+  должен ни запускать `omarchy-plymouth-set-by-theme`, ни писать в
+  `/var/lib/omarchy/login` или на ESP.
 - **Границы привилегий.** Никаких `NOPASSWD`, sudoers, демонов и записи в
-  `/usr/share` со стороны плагина: Apply открывает плавающий терминал со
-  стоковой командой Omarchy.
+  системные каталоги со стороны плагина. Повышение прав при смене темы —
+  часть стоковой цепочки Omarchy и остаётся за ней.
