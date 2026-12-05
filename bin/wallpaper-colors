@@ -690,18 +690,22 @@ sync_locked() {
   backup=$m_backup
   prevhash=$m_hash
   if printf '%s\n' "$palette" | cmp -s - "$target"; then
-    # Палитра уже на месте. Обычно ничего не делаем, но если managed.json
-    # потерял запись, оверлей остаётся неуправляемым: reset/uninstall не смогут
-    # его вернуть, а каждый sync создавал бы новый осиротевший бэкап.
+    # Палитра уже на месте — файл всё равно фиксируем как применённую генерацию.
+    # Без этого после потери managed.json и СЛЕДУЮЩЕЙ смены обоев нечем отличить
+    # нетронутую генерацию от пользовательской правки (origin=2, reset вернёт
+    # старый генерат).
+    newhash=$(file_hash "$target")
+    marker_write=1
+    # Если managed.json потерял запись, оверлей остаётся неуправляемым:
+    # reset/uninstall не смогут его вернуть, а каждый sync создавал бы новый
+    # осиротевший бэкап.
     if (( ! m_present )); then
       if [[ -f $target ]]; then
         backup=$(mktemp "$state/backups/$theme.XXXXXX.toml")
         cp -f -- "$target" "$backup" || { fail "could not back up $target"; return 1; }
         kind_origin=1
       fi
-      newhash=$(file_hash "$target")
       need_manage=1
-      marker_write=1
     fi
   else
     # managed.json утерян: совпадает ли colors.toml с последней применённой

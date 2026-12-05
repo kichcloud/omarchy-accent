@@ -742,6 +742,11 @@ OMARCHY_PATH=$TMP/share/omarchy
 export OMARCHY_PATH
 "$BIN/install" >/dev/null 2>&1 || exit 1
 rm -f "$STATE/off"
+# Палитра уже на месте: хэш применённой генерации всё равно должен быть
+# записан, иначе последующая потеря managed + смена палитры снова дадут user.
+"$BIN/wallpaper-colors" sync >/dev/null 2>&1
+check 'неизменная палитра фиксирует хэш генерации' \
+  test -s "$STATE/applied-palette-hash"
 "$BIN/wallpaper-colors" mode dark >/dev/null 2>&1
 # colors.toml — нетронутая генерация от предыдущего режима; managed утерян.
 # Меняем режим на light: новая палитра отличается от текущего файла, но хэш
