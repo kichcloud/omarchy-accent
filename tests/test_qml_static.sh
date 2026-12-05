@@ -109,7 +109,7 @@ check 'Service: watchdog перезаводится после старта' \
 # FileView не обновляет text() сам: без reload()+onLoaded сервис сравнивал бы
 # вечно устаревшее имя темы и заметку applied-theme.
 check 'Service: FileView перечитывается по fileChanged' \
-  bash -c 'test "$(grep -c "onFileChanged: .*reload()" "$1")" -ge 2' _ "$ROOT/Service.qml"
+  bash -c 'test "$(grep -c "onFileChanged:" "$1")" -ge 2 && test "$(grep -c "reload()" "$1")" -ge 2' _ "$ROOT/Service.qml"
 check 'Service: имя темы читается в onLoaded' \
   bash -c 'test "$(grep -c "onLoaded:" "$1")" -ge 2' _ "$ROOT/Service.qml"
 check 'Service: Process отмечают успешный запуск' \
@@ -128,10 +128,26 @@ check 'Service: activity до guard installed' \
     g=$(grep -n "if (!root.installed) return" <<<"$s" | head -1 | cut -d: -f1)
     test -n "$a" && test -n "$g" && test "$a" -lt "$g"
   ' _ "$ROOT/Service.qml"
+# Сравнение с applied-theme не должно зависеть от «гарантированных» 150 мс:
+# пока FileView не дочитал перезаписанный файл, решение откладывается.
+check 'Service: themeCheck ждёт загрузки applied-theme' \
+  bash -c '
+    s=$(sed -n "/id: themeCheckTimer/,/^  }/p" "$1")
+    grep -qF "appliedViewDirty" <<<"$s" &&
+    grep -qF "themeCheckTimer.restart()" <<<"$s"
+  ' _ "$ROOT/Service.qml"
 check 'Service: activity перезаводит таймер ретраев' \
   bash -c '
     s=$(sed -n "/function noteActivity/,/^  }/p" "$1")
     grep -q "retryTimer.restart()" <<<"$s"
+  ' _ "$ROOT/Service.qml"
+# Ревью маркетплейса: state-копию uninstall.sh нельзя исполнять до проверки.
+check 'Service: unload проверяет state-скрипт до exec' \
+  bash -c '
+    s=$(sed -n "/Component.onDestruction:/,/^  }/p" "$1")
+    v=$(grep -n "sha256sum" <<<"$s" | head -1 | cut -d: -f1)
+    e=$(grep -n "exec bash" <<<"$s" | head -1 | cut -d: -f1)
+    test -n "$v" && test -n "$e" && test "$v" -lt "$e"
   ' _ "$ROOT/Service.qml"
 # Watchdog, короче легитимной работы CLI, убивает процесс и теряет результат.
 # Эксперимент: install watchdog 300 мс против install 900 мс -> marker не создан.
@@ -149,19 +165,23 @@ check 'Service: watchdog-и считаются из CLI-таймаутов' \
 check 'Service: cliBudget строится из CLI-таймаутов с запасом' \
   bash -c '
     e=$(sed -n "/readonly property int cliBudget:/,/cliTimeout(\"OMARCHY_ACCENT_THEME_TIMEOUT\"/p" "$1" | tr "\n" " ")
-    grep -Fq "16 * cliTimeout(\"OMARCHY_ACCENT_MATUGEN_TIMEOUT\", 20" <<<"$e" &&
+    grep -Fq "sourceCountBudget: 16" "$1" &&
+    grep -Fq "(sourceCountBudget + 4) * cliTimeout(\"OMARCHY_ACCENT_MATUGEN_TIMEOUT\", 20" <<<"$e" &&
     grep -Fq "cliTimeout(\"OMARCHY_ACCENT_THEME_TIMEOUT\", 180" <<<"$e" &&
-    grep -Fq "+ 100" <<<"$e" &&
-    # Бюджет должен покрывать худший путь: 4 источника + 6 доп. вызовов CLI.
-    test $((16 * 20 + 180 + 100)) -ge $((10 * 20 + 180 + 30))
+    grep -Fq "+ 60 + 100" <<<"$e" &&
+    # Худший путь: (N+4) matugen-вызовов + theme set + 2 flock по 30 с.
+    # Старая формула (16 * matugen + theme + 100) была короче худшего пути.
+    test $((16 * 20 + 180 + 100)) -lt $(((16 + 4) * 20 + 180 + 60)) &&
+    test $(((16 + 4) * 20 + 180 + 60 + 100)) -ge $(((16 + 4) * 20 + 180 + 60))
   ' _ "$ROOT/Service.qml"
 # Обе точки входа считают бюджет одинаково: иначе панель и сервис будут
 # прерывать одну и ту же команду в разные моменты.
 check 'BarWidget и Service: одинаковая формула cliBudget' \
   bash -c '
     for f in "$1/Service.qml" "$1/BarWidget.qml"; do
-      grep -Fq "16 * cliTimeout(\"OMARCHY_ACCENT_MATUGEN_TIMEOUT\", 20" "$f" || exit 1
-      grep -Fq "+ 100" "$f" || exit 1
+      grep -Fq "sourceCountBudget: 16" "$f" || exit 1
+      grep -Fq "(sourceCountBudget + 4) * cliTimeout(\"OMARCHY_ACCENT_MATUGEN_TIMEOUT\", 20" "$f" || exit 1
+      grep -Fq "+ 60 + 100" "$f" || exit 1
     done
   ' _ "$ROOT"
 check 'Service: periodic stat защищён timeout' \

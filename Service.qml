@@ -45,14 +45,21 @@ Item {
     var v = parseInt(raw, 10)
     return (v >= lo && v <= hi) ? v : fallback
   }
-  // Худший путь CLI: извлечение кадра видео (ffprobe + ffmpeg), исходные цвета,
-  // неудавшийся `matugen color` с фолбэком на `matugen image` для КАЖДОГО
-  // источника, theme set и два flock по 30 с (state + omarchy theme set).
-  // Число источников заранее неизвестно: берём 16 с запасом (у matugen обычно
-  // 4–6). Watchdog обязан быть НЕ короче суммы внутренних таймаутов CLI,
-  // иначе он прервёт легитимный install/sync и потеряет результат.
-  readonly property int cliBudget: 16 * cliTimeout("OMARCHY_ACCENT_MATUGEN_TIMEOUT", 20, 1, 300)
-    + cliTimeout("OMARCHY_ACCENT_THEME_TIMEOUT", 180, 1, 600) + 100
+  // Число источников с запасом: у matugen обычно 4–6, берём 16.
+  readonly property int sourceCountBudget: 16
+  // Худший путь CLI (каждый matugen-вызов ≤ matugen_timeout, N = число источников):
+  //   ffprobe + ffmpeg (извлечение кадра видео)          -> 2
+  //   matugen image --show-source-colors                  -> 1
+  //   matugen color (неудавшийся, 1-й источник)          -> 1
+  //   matugen image (фолбэк, все N источников)           -> N
+  //   Итого matugen-вызовов                              -> N + 4
+  //   omarchy theme set                                  -> theme_timeout
+  //   два flock по 30 с (state + omarchy theme set)      -> 60
+  // Watchdog обязан быть НЕ короче этой суммы, иначе он прервёт легитимный
+  // install/sync и потеряет результат. Прежняя формула (16 * matugen_timeout)
+  // считала только один вызов на источник и не покрывала фолбэк/извлечение.
+  readonly property int cliBudget: (sourceCountBudget + 4) * cliTimeout("OMARCHY_ACCENT_MATUGEN_TIMEOUT", 20, 1, 300)
+    + cliTimeout("OMARCHY_ACCENT_THEME_TIMEOUT", 180, 1, 600) + 60 + 100
 
   // Сбой apply не должен ждать следующей смены темы или обоев. Задержка
   // растёт экспоненциально и упирается в 60 с, чтобы сломанный matugen не
@@ -161,10 +168,29 @@ Item {
   // случай, если state ещё не создан. При выходе из сессии uninstall сам решит,
   // что менять тему не нужно.
   Component.onDestruction: {
+    // Ревью маркетплейса: state-копию нельзя запускать до проверки — её
+    // самопроверка внутри скрипта происходит уже после старта Bash. bundled-
+    // скрипт — часть проверенного кода плагина — используется первым. К state-копии
+    // обращаемся только если bundled отсутствует, а plugin-id-маркер вместе с
+    // контрольной суммой подтверждены ДО exec. При любом сомнении очистку
+    // пропускаем: лучше оставить state, чем выполнить чужой скрипт.
     Quickshell.execDetached([
       "bash", "-c",
-      'u=$1; [[ -f $u ]] || u=$2; [[ -f $u ]] && exec bash "$u" --on-unload',
-      "io.github.kichcloud.omarchy-accent-unload", root.stateUninstall, root.localUninstall
+      'b=$1; s=$2; d=$3; id=$4; u=$b; ' +
+      'if [[ ! -f $u ]]; then ' +
+      '  [[ -f $s && ! -L $s ]] || exit 0; ' +
+      '  [[ -f $d/plugin-id && ! -L $d/plugin-id ]] || exit 0; ' +
+      '  [[ $(cat "$d/plugin-id" 2>/dev/null) == "$id" ]] || exit 0; ' +
+      '  [[ -f $d/uninstall.sha256 && ! -L $d/uninstall.sha256 ]] || exit 0; ' +
+      '  want=$(cat "$d/uninstall.sha256" 2>/dev/null) || exit 0; ' +
+      '  got=$(sha256sum "$s" 2>/dev/null) || exit 0; ' +
+      '  [[ ${got%% *} == "$want" ]] || exit 0; ' +
+      '  u=$s; ' +
+      'fi; ' +
+      '[[ -f $u ]] && exec bash "$u" --on-unload',
+      "io.github.kichcloud.omarchy-accent-unload",
+      root.localUninstall, root.stateUninstall, root.stateDir,
+      "io.github.kichcloud.omarchy-accent"
     ])
   }
 
@@ -257,22 +283,42 @@ Item {
     printErrors: false
     // Quickshell не обновляет text() по fileChanged: без reload() и чтения в
     // onLoaded сравнение шло бы по вечно свежему кэшу первого чтения.
-    onFileChanged: appliedView.reload()
-    onLoaded: root.appliedThemeName = String(appliedView.text() || "").trim()
-    onLoadFailed: root.appliedThemeName = ""
+    onFileChanged: {
+      root.appliedViewDirty = true
+      appliedView.reload()
+    }
+    onLoaded: {
+      root.appliedThemeName = String(appliedView.text() || "").trim()
+      root.appliedViewDirty = false
+    }
+    onLoadFailed: {
+      root.appliedThemeName = ""
+      root.appliedViewDirty = false
+    }
   }
   property string appliedThemeName: ""
+  // true между записью applied-theme и её фактическим прочтением. Пока чтение
+  // идёт, сравнивать со старым именем нельзя: собственный reapply плагина
+  // выглядел бы как смена темы пользователем.
+  property bool appliedViewDirty: false
+  property int themeCheckWaits: 0
 
-  // FileView перезагружает applied-theme асинхронно, поэтому сравнение
-  // откладываем: CLI пишет заметку до reapply, и за 150 мс она гарантированно
-  // догоняет событие theme.name. Иначе собственный reapply выглядел бы как
-  // смена темы пользователем и запускал бы лишний sync.
+  // FileView перезагружает applied-theme асинхронно. Прежние фиксированные
+  // 150 мс лишь надеялись, что reload «гарантированно догонит» событие
+  // theme.name; под нагрузкой это не так. Ждём факта загрузки (с потолком на
+  // случай, если файл так и не прочитался), а не истечения времени.
   property string pendingThemeName: ""
   Timer {
     id: themeCheckTimer
     interval: 150
     repeat: false
     onTriggered: {
+      if (root.appliedViewDirty && root.themeCheckWaits < 10) {
+        root.themeCheckWaits++
+        themeCheckTimer.restart()
+        return
+      }
+      root.themeCheckWaits = 0
       var actual = root.pendingThemeName
       root.pendingThemeName = ""
       // Совпадение с applied-theme — это наш собственный reapply, а не смена
@@ -303,6 +349,7 @@ Item {
       // старым — раньше это принимало собственный reapply за смену темы.
       var name = String(themeNameView.text() || "").trim()
       if (name === "") return
+      root.themeCheckWaits = 0
       root.pendingThemeName = name
       themeCheckTimer.restart()
     }

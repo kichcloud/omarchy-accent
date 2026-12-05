@@ -76,22 +76,28 @@ run_migrations
 # только старые (>7 дней) файлы и только если managed.json читается:
 # при любом сомнении state остаётся нетронутым.
 prune_backups() {
-  local backups=$STATE_DIR/backups refs file name count
+  local backups=$STATE_DIR/backups file name count
   [[ -d $backups && ! -L $backups && -f $STATE_DIR/managed.json ]] || return 0
   # managed.json — внешние данные. Бросать старые бэкапы можно только когда
-  # структура действительно object: `[]` или `123` дают пустой refs с rc=0,
+  # структура действительно object: `[]` или `123` дают пустой список ссылок,
   # и все живые бэкапы были бы удалены, а uninstall затем отказался бы чинить
   # тему. При любом сомнении state остаётся нетронутым.
   jq -e 'type == "object"' "$STATE_DIR/managed.json" >/dev/null 2>&1 || return 0
-  refs=$(jq -r 'to_entries[]? | .value.backup? // empty | sub("^.*/"; "")' \
-    "$STATE_DIR/managed.json" 2>/dev/null) || return 0
   count=$(jq 'length' "$STATE_DIR/managed.json" 2>/dev/null) || return 0
-  # Записи есть, а ссылок нет — структура не та, что ожидал код. Не чистим.
   [[ $count =~ ^[0-9]+$ ]] || return 0
-  if (( count > 0 )) && [[ -z $refs ]]; then return 0; fi
+  # Записи есть, а ссылок на бэкапы нет — структура не та, что ожидал код.
+  if (( count > 0 )) && \
+     ! jq -e 'any(to_entries[]; (.value.backup? | type == "string"))' \
+         "$STATE_DIR/managed.json" >/dev/null 2>&1; then
+    return 0
+  fi
   while IFS= read -r -d '' file; do
     name=${file##*/}
-    if printf '%s\n' "$refs" | grep -qxF -- "$name"; then
+    # basename сравниваем внутри jq: построчный grep ломается, если имя
+    # бэкапа из подменённого managed.json содержит перевод строки.
+    if jq -e --arg n "$name" \
+        'any(to_entries[]; ((.value.backup? // "") | sub("^.*/"; "") == $n))' \
+        "$STATE_DIR/managed.json" >/dev/null 2>&1; then
       continue
     fi
     rm -f -- "$file"

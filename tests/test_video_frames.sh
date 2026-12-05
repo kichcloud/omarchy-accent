@@ -27,7 +27,13 @@ SH
 }
 write_thumb_stub
 
-frame_path() { find "$STATE/frames" -type f -name '*.png' 2>/dev/null | head -1; }
+# Кадров может быть несколько (по одному на каждое видео). `find | head -1`
+# зависит от порядка записей в каталоге и в CI брал устаревший кадр — отсюда
+# нестабильные падения. Берём тот кадр, который реально скормили matugen.
+frame_path() {
+  grep -F "image $STATE/frames/" "$TMP/matugen.log" 2>/dev/null \
+    | tail -1 | awk '{print $2}'
+}
 
 sources=$($BIN/wallpaper-colors sources)
 check 'видео: sources возвращает палитру' \

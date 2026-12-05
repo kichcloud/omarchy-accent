@@ -7,23 +7,32 @@ set -euo pipefail
 ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 source "$ROOT/bin/common.sh"
 
-# Чистим только темы, которые плагин когда-либо управлял. Если managed.json
-# потерян, сохраняем прежнее поведение (чистим все оверлеи), чтобы legacy-
-# файлы не остались навсегда.
+# Чистим только файлы, принадлежность которых доказана: старый managed.json
+# хранил sha256 сгенерированного ассета в [<тема>].assets[<имя>].hash.
+# Простое вхождение темы в managed.json ничего не доказывает — под таким
+# именем могла лежать оригинальная графика пользователя. Если запись
+# потеряна, файлы остаются: они больше никем не читаются и удалять их
+# без доказательства владельца небезопасно.
 managed=$STATE_DIR/managed.json
 managed_ok=0
-if [[ -f $managed && ! -L $managed ]] && command -v jq >/dev/null 2>&1; then
+if [[ -f $managed && ! -L $managed ]] && command -v jq >/dev/null 2>&1 &&
+   command -v sha256sum >/dev/null 2>&1; then
   jq -e 'type == "object"' "$managed" >/dev/null 2>&1 && managed_ok=1
 fi
+(( managed_ok )) || exit 0
 
 for theme in "$THEMES_DIR"/*; do
   [[ -d $theme && ! -L $theme ]] || continue
-  if (( managed_ok )); then
-    jq -e --arg t "${theme##*/}" 'has($t)' "$managed" >/dev/null 2>&1 || continue
-  fi
+  theme_name=${theme##*/}
+  jq -e --arg t "$theme_name" 'has($t)' "$managed" >/dev/null 2>&1 || continue
   for name in unlock.png preview-unlock.png; do
-    if [[ -e $theme/$name || -L $theme/$name ]]; then
-      rm -f -- "$theme/$name"
-    fi
+    target=$theme/$name
+    [[ -e $target || -L $target ]] || continue
+    recorded=$(jq -r --arg t "$theme_name" --arg n "$name" \
+      '.[$t].assets[$n].hash // ""' "$managed" 2>/dev/null) || continue
+    [[ -n $recorded ]] || continue
+    actual=$(sha256sum -- "$target" 2>/dev/null) || continue
+    [[ ${actual%% *} == "$recorded" ]] || continue
+    rm -f -- "$target"
   done
 done

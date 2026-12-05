@@ -201,23 +201,54 @@ check 'mode отвергает симлинк' test "$rc" -ne 0
 check 'цель симлинка mode не урезана' grep -q 'mode-victim' "$TMP/mode-victim"
 rm -f "$STATE/mode"
 
-# --- миграция 004 убирает legacy-ассеты логина ---
+# --- миграция 004 убирает только подтверждённо свои legacy-ассеты ---
+# Ревью маркетплейса: вхождение темы в managed.json не доказывает, что файл
+# создал плагин. Удаляем только если legacy-запись хранит sha256 и он совпал;
+# чужую графику и файлы без доказательства владельца оставляем.
+cp "$STATE/managed.json" "$TMP/managed.before-migration"
 printf '3\n' >"$STATE/schema-version"
 printf 'legacy\n' >"$THEMES/wallpaper-glass/unlock.png"
 printf 'legacy\n' >"$THEMES/wallpaper-glass/preview-unlock.png"
+h=$(sha256sum "$THEMES/wallpaper-glass/unlock.png" | cut -d' ' -f1)
+jq --arg h "$h" '
+  ."wallpaper-glass".assets = {
+    "unlock.png": {hash:$h, backup:""},
+    "preview-unlock.png": {hash:"0000000000000000000000000000000000000000000000000000000000000000", backup:""}
+  }
+' "$STATE/managed.json" >"$TMP/migration-managed.json"
+mv "$TMP/migration-managed.json" "$STATE/managed.json"
 "$BIN/install" >/dev/null 2>&1
-check 'миграция 004 удалила unlock.png' test ! -e "$THEMES/wallpaper-glass/unlock.png"
-check 'миграция 004 удалила preview-unlock.png' test ! -e "$THEMES/wallpaper-glass/preview-unlock.png"
+check 'миграция 004 удалила подтверждённый unlock.png' \
+  test ! -e "$THEMES/wallpaper-glass/unlock.png"
+check 'миграция 004 сохранила чужой preview-unlock.png' \
+  eq "$(cat "$THEMES/wallpaper-glass/preview-unlock.png")" legacy
 check 'schema-version обновлён до 4' eq "$(file "$STATE/schema-version")" 4
+cp "$TMP/managed.before-migration" "$STATE/managed.json"
+rm -f "$THEMES/wallpaper-glass/preview-unlock.png"
 
 # --- ведущий ноль в schema-version не должен пропускать миграции ---
 printf '03\n' >"$STATE/schema-version"
 printf 'legacy\n' >"$THEMES/wallpaper-glass/unlock.png"
+h=$(sha256sum "$THEMES/wallpaper-glass/unlock.png" | cut -d' ' -f1)
+jq --arg h "$h" '."wallpaper-glass".assets = {"unlock.png": {hash:$h, backup:""}}' \
+  "$STATE/managed.json" >"$TMP/migration-managed.json"
+mv "$TMP/migration-managed.json" "$STATE/managed.json"
 "$BIN/install" >/dev/null 2>&1
 check 'ведущий ноль в schema-version не ломает миграции' \
   eq "$(file "$STATE/schema-version")" 4
 check 'миграция 004 сработала при schema=03' \
   test ! -e "$THEMES/wallpaper-glass/unlock.png"
+cp "$TMP/managed.before-migration" "$STATE/managed.json"
+
+# --- без managed.json миграция не трогает чужую графику ---
+printf '3\n' >"$STATE/schema-version"
+printf 'user original\n' >"$THEMES/wallpaper-glass/unlock.png"
+mv "$STATE/managed.json" "$TMP/managed.hidden"
+"$BIN/install" >/dev/null 2>&1
+check 'миграция 004 сохраняет графику без managed.json' \
+  eq "$(cat "$THEMES/wallpaper-glass/unlock.png")" 'user original'
+mv "$TMP/managed.hidden" "$STATE/managed.json"
+rm -f "$THEMES/wallpaper-glass/unlock.png"
 
 # --- чтение state по симлинку: запись запрещена, чтение обязано симметрично ---
 # setmode без аргумента печатал режим прямо из $STATE/mode по симлинку,
@@ -692,6 +723,26 @@ check 'install сохранил managed.json при не-object' \
 # не-object managed.json (jq has() на массиве падает) — это safety-fail, а не
 # баг. Возвращаем пустой объект перед продолжением.
 printf '{}\n' >"$STATE/managed.json"
+
+# --- install: \n в basename бэкапа не должен удалять живой файл ---
+# refs был построчным `jq -r | grep -qxF`. Подменённый managed.json с `\n` в
+# имени давал basename из двух строк, grep не находил совпадения, и живой
+# (>7 дней) бэкап удалялся — uninstall не смог бы восстановить тему.
+"$BIN/install" >/dev/null 2>&1 || exit 1
+nl_name=$(printf 'foo\nbar.toml')
+nl_file="$STATE/backups/$nl_name"
+printf 'LIVE-PALETTE\n' >"$nl_file"
+touch -d '10 days ago' "$nl_file"
+jq -n --arg b "$STATE/backups/$nl_name" \
+  '{"wallpaper-glass":{backup:$b,hash:"",image:"",backup_kind:"user"}}' \
+  >"$STATE/managed.json"
+"$BIN/install" --ensure >/dev/null 2>&1 || true
+check 'install сохраняет живой бэкап с \n в имени' test -f "$nl_file"
+check 'install не меняет managed.json с \n' \
+  eq "$(jq -r '."wallpaper-glass".backup' "$STATE/managed.json")" \
+     "$STATE/backups/$nl_name"
+printf '{}\n' >"$STATE/managed.json"
+rm -f -- "$nl_file"
 
 # --- uninstall: enabled=false + недоступный shell.json не снимает палитру ---
 "$BIN/install" >/dev/null 2>&1 || exit 1

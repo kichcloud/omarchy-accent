@@ -86,8 +86,18 @@ Panel {
     var v = parseInt(raw, 10)
     return (v >= lo && v <= hi) ? v : fallback
   }
-  readonly property int cliBudget: 16 * cliTimeout("OMARCHY_ACCENT_MATUGEN_TIMEOUT", 20, 1, 300)
-    + cliTimeout("OMARCHY_ACCENT_THEME_TIMEOUT", 180, 1, 600) + 100
+  // Число источников с запасом: у matugen обычно 4–6, берём 16.
+  readonly property int sourceCountBudget: 16
+  // Худший путь CLI (каждый matugen-вызов ≤ matugen_timeout, N = число источников):
+  //   ffprobe + ffmpeg (извлечение кадра видео)          -> 2
+  //   matugen image --show-source-colors                  -> 1
+  //   matugen color (неудавшийся, 1-й источник)          -> 1
+  //   matugen image (фолбэк, все N источников)           -> N
+  //   Итого matugen-вызовов                              -> N + 4
+  //   omarchy theme set                                  -> theme_timeout
+  //   два flock по 30 с (state + omarchy theme set)      -> 60
+  readonly property int cliBudget: (sourceCountBudget + 4) * cliTimeout("OMARCHY_ACCENT_MATUGEN_TIMEOUT", 20, 1, 300)
+    + cliTimeout("OMARCHY_ACCENT_THEME_TIMEOUT", 180, 1, 600) + 60 + 100
 
   component T: Text {
     textFormat: Text.PlainText
