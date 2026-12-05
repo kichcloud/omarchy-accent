@@ -154,8 +154,14 @@ check 'BarWidget: watchdog завершения снимает running' \
 # рассинхрона с таймаутами CLI (было 330000 при бюджете 330 с).
 check 'BarWidget: нет захардкоженного интервала watchdog' \
   bash -c '! grep -q "interval: 330000" "$1"' _ "$ROOT/BarWidget.qml"
-check 'BarWidget: нет неиспользуемого импорта qs.Commons' \
-  bash -c 'test "$(grep -cx "import qs.Commons" "$1")" -eq 0' _ "$ROOT/BarWidget.qml"
+# `Style` используется в панели без префикса и живёт в qs.Commons: удаление
+# неалиасированного импорта ломает GUI (ReferenceError: Style is not defined).
+check 'BarWidget: импорт qs.Commons для Style на месте' \
+  bash -c '
+    grep -qx "import qs.Commons" "$1" &&
+    grep -qx "import qs.Commons as Commons" "$1" &&
+    grep -q "Style\." "$1"
+  ' _ "$ROOT/BarWidget.qml"
 # Поздний stderr не должен перетирать ошибку, уже показанную watchdog'ом.
 check 'BarWidget: stderr не перетирает финализированную ошибку' \
   bash -c '
