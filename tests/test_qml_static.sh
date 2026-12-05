@@ -141,13 +141,13 @@ check 'Service: activity перезаводит таймер ретраев' \
     s=$(sed -n "/function noteActivity/,/^  }/p" "$1")
     grep -q "retryTimer.restart()" <<<"$s"
   ' _ "$ROOT/Service.qml"
-# Ревью маркетплейса: state-копию uninstall.sh нельзя исполнять до проверки.
-check 'Service: unload проверяет state-скрипт до exec' \
+# Ревью маркетплейса: при выгрузке исполняется только bundled-скрипт.
+check 'Service: unload запускает только bundled uninstaller' \
   bash -c '
     s=$(sed -n "/Component.onDestruction:/,/^  }/p" "$1")
-    v=$(grep -n "sha256sum" <<<"$s" | head -1 | cut -d: -f1)
-    e=$(grep -n "exec bash" <<<"$s" | head -1 | cut -d: -f1)
-    test -n "$v" && test -n "$e" && test "$v" -lt "$e"
+    grep -qF "root.localUninstall" <<<"$s" &&
+    ! grep -qF "root.stateUninstall" <<<"$s" &&
+    ! grep -qF "sha256sum" <<<"$s"
   ' _ "$ROOT/Service.qml"
 # Watchdog, короче легитимной работы CLI, убивает процесс и теряет результат.
 # Эксперимент: install watchdog 300 мс против install 900 мс -> marker не создан.

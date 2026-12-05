@@ -17,10 +17,8 @@ Item {
   readonly property string currentDir: Quickshell.env("HOME") + "/.local/state/omarchy/current"
   // Путь вычисляется только из HOME — ровно так же, как в common.sh.
   // OMARCHY_ACCENT_STATE_DIR намеренно не читается: QML не может проверить
-  // его, а onDestruction запускает uninstall.sh именно отсюда. Подсунутый
-  // через env путь привёл бы к выполнению чужого uninstall.sh.
+  // его, а вотчеры следили бы за непроверенным каталогом.
   readonly property string stateDir: Quickshell.env("HOME") + "/.local/state/omarchy/io.github.kichcloud.omarchy-accent"
-  readonly property string stateUninstall: stateDir + "/uninstall.sh"
 
   property bool installed: false
   property bool pending: false
@@ -168,29 +166,15 @@ Item {
   // случай, если state ещё не создан. При выходе из сессии uninstall сам решит,
   // что менять тему не нужно.
   Component.onDestruction: {
-    // Ревью маркетплейса: state-копию нельзя запускать до проверки — её
-    // самопроверка внутри скрипта происходит уже после старта Bash. bundled-
-    // скрипт — часть проверенного кода плагина — используется первым. К state-копии
-    // обращаемся только если bundled отсутствует, а plugin-id-маркер вместе с
-    // контрольной суммой подтверждены ДО exec. При любом сомнении очистку
-    // пропускаем: лучше оставить state, чем выполнить чужой скрипт.
+    // Ревью маркетплейса: выполнять можно только bundled-скрипт из каталога
+    // плагина. Копия в state лежит в записываемом каталоге: совпадение её
+    // хэша с локальной метаданными доказывает лишь согласованность, но не
+    // происхождение. Если bundled уже удалён, автоматическую очистку
+    // пропускаем — лучше оставить state, чем исполнять чужой код.
     Quickshell.execDetached([
       "bash", "-c",
-      'b=$1; s=$2; d=$3; id=$4; u=$b; ' +
-      'if [[ ! -f $u ]]; then ' +
-      '  [[ -f $s && ! -L $s ]] || exit 0; ' +
-      '  [[ -f $d/plugin-id && ! -L $d/plugin-id ]] || exit 0; ' +
-      '  [[ $(cat "$d/plugin-id" 2>/dev/null) == "$id" ]] || exit 0; ' +
-      '  [[ -f $d/uninstall.sha256 && ! -L $d/uninstall.sha256 ]] || exit 0; ' +
-      '  want=$(cat "$d/uninstall.sha256" 2>/dev/null) || exit 0; ' +
-      '  got=$(sha256sum "$s" 2>/dev/null) || exit 0; ' +
-      '  [[ ${got%% *} == "$want" ]] || exit 0; ' +
-      '  u=$s; ' +
-      'fi; ' +
-      '[[ -f $u ]] && exec bash "$u" --on-unload',
-      "io.github.kichcloud.omarchy-accent-unload",
-      root.localUninstall, root.stateUninstall, root.stateDir,
-      "io.github.kichcloud.omarchy-accent"
+      'u=$1; [[ -f $u && ! -L $u ]] || exit 0; exec bash "$u" --on-unload',
+      "io.github.kichcloud.omarchy-accent-unload", root.localUninstall
     ])
   }
 
