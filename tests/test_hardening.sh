@@ -730,4 +730,84 @@ check 'sync с пустой палитрой в кэше не падает' test
 check 'пустая палитра пересобрана' \
   jq -e '.palettes[0] | length > 0' "$STATE/sources.json" >/dev/null
 
+# --- потеря managed + смена обоев: старая генерация не становится «user» ---
+# Ветка «палитра отличается» ставила origin=2 даже когда colors.toml оставался
+# нетронутой генерацией от прошлых обоев. reset/uninstall возвращали её вместо
+# стока. Хэш применённой палитры хранится отдельно от managed.json и позволяет
+# отличить генерацию от ручной правки (последняя обязана остаться user).
+STOCK_DIR=$TMP/share/omarchy/themes/wallpaper-glass
+mkdir -p "$STOCK_DIR"
+printf 'stock palette\naccent = "#7fbbb3"\n' >"$STOCK_DIR/colors.toml"
+OMARCHY_PATH=$TMP/share/omarchy
+export OMARCHY_PATH
+"$BIN/install" >/dev/null 2>&1 || exit 1
+rm -f "$STATE/off"
+"$BIN/wallpaper-colors" mode dark >/dev/null 2>&1
+# colors.toml — нетронутая генерация от предыдущего режима; managed утерян.
+# Меняем режим на light: новая палитра отличается от текущего файла, но хэш
+# последней применённой палитры совпадает с ним → это генерация, не правка.
+printf '{}\n' >"$STATE/managed.json"
+"$BIN/wallpaper-colors" mode light >/dev/null 2>&1
+check 'потеря managed при смене палитры помечается stock' \
+  eq "$(jq -r '."wallpaper-glass".backup_kind' "$STATE/managed.json")" stock
+"$BIN/wallpaper-colors" reset >/dev/null 2>&1
+check 'reset после потери managed возвращает сток' \
+  grep -q 'stock palette' "$THEMES/wallpaper-glass/colors.toml"
+# Ручная правка accent после потери managed остаётся пользовательской.
+rm -f "$STATE/off"
+"$BIN/wallpaper-colors" sync >/dev/null 2>&1
+cp "$THEMES/wallpaper-glass/colors.toml" "$TMP/hand-edited.toml"
+sed 's/^accent = .*/accent = "#123456"/' "$TMP/hand-edited.toml" \
+  >"$THEMES/wallpaper-glass/colors.toml"
+printf '{}\n' >"$STATE/managed.json"
+"$BIN/wallpaper-colors" sync >/dev/null 2>&1
+check 'ручная правка после потери managed остаётся user' \
+  eq "$(jq -r '."wallpaper-glass".backup_kind' "$STATE/managed.json")" user
+unset OMARCHY_PATH
+
+# --- sources: симлинк last-error не должен утекать в панель ---
+"$BIN/install" >/dev/null 2>&1 || exit 1
+printf 'harmless\nTOPSECRET-LASTERROR\n' >"$TMP/error-target"
+rm -f "$STATE/last-error"; ln -s "$TMP/error-target" "$STATE/last-error"
+"$BIN/wallpaper-colors" sources >"$TMP/sources-symlink.json" 2>/dev/null || true
+check 'sources не читает last-error по симлинку' \
+  bash -c '! grep -q TOPSECRET-LASTERROR "$1"' _ "$TMP/sources-symlink.json"
+rm -f "$STATE/last-error"
+
+# --- fail/log_error: ESC из внешнего имени темы не попадает в панель ---
+orig_theme_name=$(cat "$CUR/theme.name")
+printf 'evil\033[31mtheme\n' >"$CUR/theme.name"
+set +e
+err=$("$BIN/wallpaper-colors" sync 2>&1 >/dev/null)
+rc=$?
+set -e
+printf '%s\n' "$err" >"$TMP/esc.err"
+check 'имя темы с ESC отклоняется' test "$rc" -ne 0
+check 'ESC-байты не уходят в stderr' \
+  bash -c '! grep -q "$(printf "\033")" "$1"' _ "$TMP/esc.err"
+check 'ESC-байты не попадают в last-error' \
+  bash -c '! grep -q "$(printf "\033")" "$1"' _ "$STATE/last-error"
+printf '%s\n' "$orig_theme_name" >"$CUR/theme.name"
+
+# --- lock-fd: фоновый потомок omarchy не удерживает state-lock ---
+# exec 9<> без CLOEXEC передаёт fd в `sleep &` внутри `omarchy theme set`:
+# после выхода CLI uninstall висел бы на flock -w 30.
+cat >"$STUBS/omarchy" <<SH
+#!/bin/sh
+if [ "\$1" = theme ] && [ "\$2" = set ]; then
+  sleep 60 &
+  echo \$! >"$TMP/bg.pid"
+  exit 0
+fi
+exit 0
+SH
+chmod +x "$STUBS/omarchy"
+"$BIN/wallpaper-colors" pick 0 >/dev/null 2>&1 || true
+sleep 0.3
+check 'state-lock не унаследован фоновым потомком' \
+  flock -n "$STATE/lock" -c 'exit 0'
+bg=$(cat "$TMP/bg.pid" 2>/dev/null || true)
+[[ -n $bg ]] && kill "$bg" 2>/dev/null || true
+write_omarchy_shell_stub
+
 report

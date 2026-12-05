@@ -101,6 +101,16 @@ Panel {
     if (root.sourcesBusy) { root.sourcesDirty = true; return }
     root.sourcesBusy = true
     root.loading = !root.colors.length
+    // Поколение читается как у pick/mode: события от убитого watchdog'ом
+    // процесса приходят позже (сначала streamFinished, потом exited) и не
+    // должны закрывать уже новое чтение. до подтверждённого onStarted events
+    // вообще игнорируются — там ещё неизвестно, от какого процесса они.
+    sourcesProc.generation++
+    // Пока новый процесс не подтвердил старт, события НИ от какого процесса
+    // не принимаются: задержанные streamFinished/exited от убитого watchdog'ом
+    // чтения приходят позже и иначе закрыли бы ещё не начавшееся новое.
+    sourcesProc.activeGeneration = -1
+    sourcesProc.awaitingStart = true
     sourcesProc.parseOk = false
     sourcesProc.started = false
     sourcesProc.finalized = false
@@ -116,6 +126,10 @@ Panel {
   function finishSources(code) {
     if (sourcesProc.finalized) return
     sourcesProc.finalized = true
+    // Дальнейшие события этого поколения (в т.ч. отложенный stderr) больше
+    // не относятся к валидному чтению и должны отбрасываться.
+    sourcesProc.activeGeneration = -1
+    sourcesProc.awaitingStart = false
     root.sourcesBusy = false
     sourcesWatchdog.stop()
     sourcesDoneWatchdog.stop()
@@ -133,7 +147,9 @@ Panel {
     id: sourcesAgainTimer
     interval: 50
     repeat: false
-    onTriggered: root.refresh()
+    // Панель могла закрыться, пока шло чтение: тяжёлый sources не должен
+    // стартовать впустую после закрытия.
+    onTriggered: if (root.opened) root.refresh()
   }
 
   // Последняя ошибка и настройки меняются не только при открытии панели:
@@ -144,7 +160,9 @@ Panel {
     id: statusTimer
     interval: 300
     repeat: false
-    onTriggered: root.refresh()
+    // watchStatus() уже гейтит opened на момент события, но файл мог измениться
+    // и за 300 мс дебаунса — после закрытия панели перечитывать не нужно.
+    onTriggered: if (root.opened) root.refresh()
   }
   function watchStatus() {
     if (root.opened) statusTimer.restart()
@@ -230,6 +248,11 @@ Panel {
     property bool parseOk: false
     property bool started: false
     property bool finalized: false
+    // generation растёт на каждом refresh(), activeGeneration выставляется
+    // только в onStarted. События от предыдущего запуска отбрасываются.
+    property int generation: 0
+    property int activeGeneration: -1
+    property bool awaitingStart: false
     // Гарантированный SIGKILL: watchdog в QML шлёт лишь SIGTERM, а CLI
     // мог бы зависнуть в неубиваемом poll/ flock.
     command: ["timeout", "--kill-after=2s", String(root.cliBudget - 5),
@@ -237,6 +260,7 @@ Panel {
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        if (sourcesProc.activeGeneration !== sourcesProc.generation) return
         root.loading = false
         try {
           let r = JSON.parse(String(text || "").trim())
@@ -274,15 +298,24 @@ Panel {
       // После успешного разбора output предупреждения в stderr не должны
       // превращаться в ошибку в панели.
       onStreamFinished: {
+        if (sourcesProc.activeGeneration !== sourcesProc.generation) return
         var s = String(text || "").trim()
         if (s && !sourcesProc.parseOk) root.sourceError = s
       }
     }
     onStarted: function() {
+      // Повторный onStarted того же поколения — задержанный старт старого
+      // процесса; он не должен перезаписать флаги уже идущего чтения.
+      if (sourcesProc.activeGeneration === sourcesProc.generation) return
+      sourcesProc.activeGeneration = sourcesProc.generation
+      sourcesProc.awaitingStart = false
       sourcesProc.started = true
       sourcesWatchdog.stop()
     }
-    onExited: function(code) { root.finishSources(code) }
+    onExited: function(code) {
+      if (sourcesProc.activeGeneration !== sourcesProc.generation) return
+      root.finishSources(code)
+    }
   }
   Timer {
     id: sourcesWatchdog
@@ -524,6 +557,9 @@ Panel {
       onMoveRequested: function(dx, dy) { panel.moveFocus(dx !== 0 ? dx : dy) }
       onActivateRequested: panel.activateFocused()
       onCloseRequested: root.close()
+      // PanelKeyCatcher уже accept'ит Tab; без обработчика он пропадал бы и не
+      // переходил к следующей панели, и не уходил в навигацию по содержимому.
+      onTabRequested: function(direction) { root.switchPanel(direction) }
 
       Column {
         id: col

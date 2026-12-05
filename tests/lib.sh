@@ -163,6 +163,10 @@ else:
 PY
   chmod +x "$STUBS/matugen"
 
+  # Наследованные переменные ломают воспроизводимость: OMARCHY_PATH уводит
+  # темы в чужой каталог, STATE_DIR — состояние, таймауты меняют Budget CLI.
+  unset OMARCHY_PATH OMARCHY_ACCENT_STATE_DIR \
+        OMARCHY_ACCENT_MATUGEN_TIMEOUT OMARCHY_ACCENT_THEME_TIMEOUT
   export HOME="$HOME_DIR" PATH="$STUBS:$PATH" LOG \
          MATUGEN_LOG="$TMP/matugen.log" \
          XDG_CONFIG_HOME="$HOME_DIR/.config" \

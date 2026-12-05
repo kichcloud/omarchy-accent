@@ -22,12 +22,27 @@ while IFS= read -r key; do
 done < <(grep -rhoE 'strings\.t\("[^"]+"' "$ROOT"/*.qml |
   sed 's/strings\.t("//; s/"$//' | sort -u)
 
-# Перевод не должен терять %1: .arg() в QML иначе подставит число не туда.
-check 'i18n: ключи и плейсхолдеры %1 совпадают в en/ru' \
+# Перевод не должен терять/менять плейсхолдеры: .arg() в QML иначе подставит
+# число не туда. Проверяем все %N, а не только %1 (старый grep ловил мутацию
+# `%2` только если она встречалась в обеих локалях).
+check 'i18n: ключи и плейсхолдеры %N совпадают в en/ru' \
   bash -c '
-    diff <(jq -r "to_entries[] | \"\\(.key) \\(.value | scan(\"%1\") | length)\"" "$1/i18n/en.json" | sort) \
-         <(jq -r "to_entries[] | \"\\(.key) \\(.value | scan(\"%1\") | length)\"" "$1/i18n/ru.json" | sort)
+    diff <(jq -r "to_entries[] | \"\\(.key) \\(.value | [scan(\"%[0-9]\")] | sort | join(\",\"))\"" "$1/i18n/en.json" | sort) \
+         <(jq -r "to_entries[] | \"\\(.key) \\(.value | [scan(\"%[0-9]\")] | sort | join(\",\"))\"" "$1/i18n/ru.json" | sort)
   ' _ "$ROOT"
+# Мёртвые ключи маскируют опечатку в strings.t(): пока ключ есть в обеих
+# локалях, пропущенный вызов не ловится. Каждый ключ обязан использоваться.
+check 'i18n: нет мёртвых ключей' \
+  bash -c '
+    diff <(jq -r "keys[]" "$1/i18n/en.json" | sort) \
+         <(grep -rhoE "strings\.t\(\"[^\"]+\"" "$1"/*.qml | sed "s/strings\.t(\"//; s/\"$//" | sort -u)
+  ' _ "$ROOT"
+# Пути к i18n и CLI сравниваются с реальным расположением: мутация
+# `Qt.resolvedUrl("i18n2")` проходила все проверки ключей и разбивала панель.
+check 'BarWidget: каталог переводов i18n' \
+  grep -Fq 'directory: Qt.resolvedUrl("i18n")' "$ROOT/BarWidget.qml"
+check 'BarWidget: путь к CLI bin/wallpaper-colors' \
+  grep -Fq 'Qt.resolvedUrl("bin/wallpaper-colors")' "$ROOT/BarWidget.qml"
 
 # Любой новый Text без textFormat должен быть сразу заметен: в плагине
 # используется один общий компонент T с PlainText, остальные Text-синки
@@ -243,6 +258,26 @@ check 'BarWidget: фокус пропускает неинтерактивные
     grep -q "if (panel.interactiveAt(next)) break" "$1" &&
     grep -q "panel.focusIndex = newRows - 1" "$1" &&
     grep -q "function onLockedChanged()" "$1"
+  ' _ "$ROOT/BarWidget.qml"
+# PanelKeyCatcher.accept'ит Tab сам: без onTabRequested клавиша пропадала и не
+# переключала панель, и не уходила во встроенную навигацию.
+check 'BarWidget: Tab переключает панель' \
+  grep -Fq 'onTabRequested: function(direction) { root.switchPanel(direction) }' "$ROOT/BarWidget.qml"
+# Backend sources может быть убит watchdog'ом: задержанные streamFinished/exited
+# от старого процесса должны отбрасываться по generation, иначе они закрывают
+# уже новое чтение, а его корректное завершение игнорируется.
+check 'BarWidget: sources защищён generation от stale-событий' \
+  bash -c '
+    grep -q "property int generation: 0" "$1" &&
+    test "$(grep -c "activeGeneration !== sourcesProc.generation" "$1")" -ge 3 &&
+    grep -q "sourcesProc.generation++" "$1" &&
+    grep -q "sourcesProc.activeGeneration = sourcesProc.generation" "$1"
+  ' _ "$ROOT/BarWidget.qml"
+# Таймеры отложенного чтения не должны запускать тяжёлый CLI после закрытия
+# панели: watchStatus() гейтит только момент события, а не момент срабатывания.
+check 'BarWidget: отложенное чтение гейтится opened' \
+  bash -c '
+    test "$(grep -c "onTriggered: if (root.opened) root.refresh()" "$1")" -ge 2
   ' _ "$ROOT/BarWidget.qml"
 
 report

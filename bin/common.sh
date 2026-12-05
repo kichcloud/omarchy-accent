@@ -237,16 +237,26 @@ require_deps() {
   return "$missing"
 }
 
+# Сообщения об ошибках идут в last-error (их читает панель) и в stderr. Имя
+# темы и пути приходят из внешних файлов: ESC/control-байты меняли бы цвет и
+# положение текста в панели. Таб и перевод строки сохраняем.
+# (Bash не хранит NUL в переменных, поэтому 0 обрабатывать не нужно.)
+sanitize_error_text() {
+  LC_ALL=C tr -d '\001-\010\013\014\016-\037\177' <<<"$1"
+}
+
 log_error() {
   ensure_state
   # last-error читает панель. Не даём тексту расти бесконечно и не повторяем
   # уже записанное сообщение, даже если оно было не последней строкой.
+  local message
+  message=$(sanitize_error_text "$*")
   local path=$STATE_DIR/last-error line
   [[ -L $path ]] && return 0
   local -a keep=()
   if [[ -f $path ]]; then
     while IFS= read -r line; do
-      [[ ${line#* } == "$*" ]] && return 0
+      [[ ${line#* } == "$message" ]] && return 0
       keep+=("$line")
     done <"$path"
   fi
@@ -254,7 +264,7 @@ log_error() {
   {
     if ((${#keep[@]} > 0)); then printf '%s\n' "${keep[@]}"; fi
     date -Is | tr -d '\n'
-    printf ' %s\n' "$*"
+    printf ' %s\n' "$message"
   } | state_write "$path" || true
 }
 

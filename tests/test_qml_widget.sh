@@ -6,6 +6,9 @@
 set -uo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 trap 'rm -rf "$TMP"' EXIT
+# Quickshell пишет логи в XDG_RUNTIME_DIR; без изоляции тест трогал бы
+# реальный /run/user/<uid>/quickshell.
+mkdir -p "$RUNTIME"
 
 if ! command -v quickshell >/dev/null 2>&1; then
   echo "SKIP: quickshell is not installed; widget runtime test skipped"
@@ -113,13 +116,14 @@ Item {
   signal moveRequested(var dx, var dy)
   signal activateRequested()
   signal closeRequested()
+  signal tabRequested(int direction)
 }
 EOF
 
 out=$TMP/widget.log
 # Запускаем именно исходный файл плагина: копии с подправленным импортом не
 # защитили бы от ошибки в реальном BarWidget.qml.
-QML_IMPORT_PATH="$MOD" HOME="$TMP/home" QT_QPA_PLATFORM=offscreen \
+QML_IMPORT_PATH="$MOD" HOME="$TMP/home" XDG_RUNTIME_DIR="$RUNTIME" QT_QPA_PLATFORM=offscreen \
   timeout 10 quickshell -p "$ROOT/BarWidget.qml" --no-color >"$out" 2>&1 || true
 
 check 'BarWidget.qml: реальный виджет загружен' grep -q 'WIDGET-LOADED' "$out"
@@ -165,12 +169,21 @@ sed \
   -e 's|sourcesDoneWatchdog.interval = root.cliBudget \* 1000|sourcesDoneWatchdog.interval = 1500|' \
   -e 's|root.bin, "sources"|"bash", "'"$HANG"'"|' \
   -e 's|  property string sourceError: ""|  property string sourceError: ""\n  onSourceErrorChanged: console.log("SOURCES-ERROR:", root.sourceError)|' \
+  -e '/id: sourcesDoneWatchdog/,/^  }/ s|    onTriggered: {|    onTriggered: { console.log("WD-FIRED")|' \
+  -e '/id: sourcesDoneWatchdog/,/^  }/ s|      root.finishSources(1)|      root.finishSources(1); console.log("WD-STATE:", root.sourcesBusy)|' \
   "$ROOT/BarWidget.qml" >"$WD/BarWidget.qml"
 out2=$TMP/watchdog.log
-QML_IMPORT_PATH="$MOD2" HOME="$TMP/home" QT_QPA_PLATFORM=offscreen \
+QML_IMPORT_PATH="$MOD2" HOME="$TMP/home" XDG_RUNTIME_DIR="$RUNTIME" QT_QPA_PLATFORM=offscreen \
   timeout 10 quickshell -p "$WD/BarWidget.qml" --no-color >"$out2" 2>&1 || true
+# Метки обязательны: без WD-STATE тест проходил и при отключённых watchdog'ах —
+# ошибку ставил catch пустого stdout после timeout 10, а не сам watchdog.
 check 'BarWidget: watchdog снимает зависшее чтение источников' \
-  grep -Fq 'SOURCES-ERROR: error.colors' "$out2"
+  bash -c '
+    f=$(grep -n "WD-FIRED" "$1" | head -1 | cut -d: -f1)
+    s=$(grep -n "WD-STATE: false" "$1" | head -1 | cut -d: -f1)
+    e=$(grep -n "SOURCES-ERROR: error.colors" "$1" | head -1 | cut -d: -f1)
+    [[ -n $f && -n $s && -n $e && $f -lt $e ]]
+  ' _ "$out2"
 check 'BarWidget: нет ошибок QML в сценарии зависших источников' \
   bash -c '! grep -qE "ReferenceError|TypeError|Cannot assign|Failed to load|is not defined" "$1"' _ "$out2"
 report

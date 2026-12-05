@@ -10,6 +10,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 # setup_home() не вызывается, поэтому её trap не установлен — убираем TMP сами,
 # в том числе при пропуске теста без установленного quickshell.
 trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$RUNTIME"
 
 if ! command -v quickshell >/dev/null 2>&1; then
   echo "SKIP: quickshell is not installed; retry recovery test skipped"
@@ -84,7 +85,7 @@ SH
     injector=$!
   fi
 
-  HOME="$case_dir/home" QT_QPA_PLATFORM=offscreen timeout 10 \
+  HOME="$case_dir/home" XDG_RUNTIME_DIR="$RUNTIME" QT_QPA_PLATFORM=offscreen timeout 10 \
     quickshell -p "$case_dir/Service.qml" --no-color >"$case_dir/out" 2>&1 || true
   [[ -n $injector ]] && kill "$injector" 2>/dev/null || true
   wait "$injector" 2>/dev/null || true

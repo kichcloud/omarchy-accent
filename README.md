@@ -201,6 +201,7 @@ bash tests/test_hardening.sh
 bash tests/test_qml_static.sh
 bash tests/test_qml_runtime.sh
 bash tests/test_qml_retry.sh
+bash tests/test_qml_widget.sh
 omarchy plugin validate .
 ```
 

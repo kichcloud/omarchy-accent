@@ -60,8 +60,14 @@ exec 7<>"$STATE_DIR/install.lock"
 # повторит через scheduleRetry.
 if ! flock -w 30 7; then
   echo "install: timed out waiting for another install" >&2
+  exec 7>&-
   exit 1
 fi
+# fd7 не должен уйти в дочерние install/sync/matugen: фоновый потомок иначе
+# удерживал бы install.lock после выхода. Лок держит процесс-keeper, основная
+# оболочка закрывает fd сразу после захвата.
+coproc KEEP_INSTALL_LOCK { cat >/dev/null; }
+exec 7>&-
 
 run_migrations
 

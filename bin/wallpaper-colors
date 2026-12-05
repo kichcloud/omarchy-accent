@@ -16,6 +16,10 @@ cache=$state/sources.json
 # Сервис сверяет theme.name с этой заметкой, чтобы отличить свою перезапись
 # от настоящей смены темы пользователем. Пишется до reapply.
 appliedf=$state/applied-theme
+# Хэш палитры, которую плагин реально записал последний раз. Нужен, чтобы после
+# потери managed.json отличить нетронутую генерацию (вернуть сток) от правки
+# пользователя (сохранить как user): applied-theme хранит только имя темы.
+appliedhash=$state/applied-palette-hash
 work=
 tmp=
 # Таймауты — настройки этого плагина: неймспейс и числовая проверка не дают
@@ -68,8 +72,12 @@ cleanup() {
 trap cleanup EXIT
 
 fail() {
-  log_error "$*"
-  printf '%s\n' "$*" >&2
+  # Имя темы/путь приходят из внешних файлов: чистим ESC перед stderr и
+  # last-error, иначе сообщение меняло бы цвет и курсор в панели.
+  local message
+  message=$(sanitize_error_text "$*")
+  log_error "$message"
+  printf '%s\n' "$message" >&2
   return 1
 }
 
@@ -137,15 +145,22 @@ read_current() {
 }
 
 # Держит state-lock до конца команды: все записи состояния сериализованы.
+# fd НЕ оставляем в этой оболочке: bash не ставит CLOEXEC на `exec 9<>`, поэтому
+# fd унаследовали бы все потомки, включая фоновый процесс из `omarchy theme set`.
+# Такой потомок удерживал бы flock ещё 60 с после выхода CLI, и uninstall висел
+# бы на `flock -w 30`. Вместо этого лок держит отдельный процесс-keeper: он
+# получает fd9 по наследству и завершается по EOF канала при выходе оболочки.
 lock_and_read() {
   ensure_state_file "$state/lock" || { fail "unsafe lock file in state"; return 1; }
   exec 9<>"$state/lock"
   if ! flock -w 30 9; then
+    exec 9>&-
     fail "timed out waiting for the plugin state lock"
     return 1
   fi
+  coproc KEEP_STATE_LOCK { cat >/dev/null; }
+  exec 9>&-
   if ! read_current; then
-    exec 9>&-
     return 1
   fi
 }
@@ -628,6 +643,12 @@ publish_cache() {
 }
 
 sync_locked() {
+  # Хэш последней применённой палитры читаем ДО записи: по нему после потери
+  # managed.json отличаем нетронутую генерацию от пользовательской правки.
+  local marker_hash=
+  if [[ -f $appliedhash && ! -L $appliedhash ]]; then
+    marker_hash=$(cat "$appliedhash" 2>/dev/null || true)
+  fi
   # Сервис отличает свою перезапись theme.name от настоящей смены темы.
   # Заметка пишется в начале ЛЮБОЙ синхронизации — в том числе для git-темы
   # и выключенной темы. Иначе переход «git-тема → уже перекрашенная тема»
@@ -642,7 +663,7 @@ sync_locked() {
     ensure_cache || return 1
   fi
 
-  local target idx palette backup prevhash newhash need_manage=0 kind kind_origin=0
+  local target idx palette backup prevhash newhash need_manage=0 marker_write=0 kind kind_origin=0
   local orig_backup kind_backup
   managed_load || return 1
   newhash=$m_hash
@@ -680,9 +701,20 @@ sync_locked() {
       fi
       newhash=$(file_hash "$target")
       need_manage=1
+      marker_write=1
     fi
   else
-    (( m_present )) || kind_origin=2
+    # managed.json утерян: совпадает ли colors.toml с последней применённой
+    # плагином палитрой? Если да — это старая генерация и «Тема по умолчанию»
+    # обязана вернуть сток (origin 1). Отличается — пользовательская правка,
+    # её сохраняем (origin 2).
+    if (( ! m_present )); then
+      if [[ -n $marker_hash && $(file_hash "$target") == "$marker_hash" ]]; then
+        kind_origin=1
+      else
+        kind_origin=2
+      fi
+    fi
     # Пользователь мог изменить сгенерированный файл: не затираем без бэкапа.
     # Если файла нет, сохраняем уже записанный указатель на исходный бэкап.
     if [[ -f $target ]] && { [[ -z $prevhash ]] || [[ $(file_hash "$target") != "$prevhash" ]]; }; then
@@ -698,6 +730,10 @@ sync_locked() {
     mv -f -- "$tmp" "$target"; tmp=
     newhash=$(file_hash "$target")
     need_manage=1
+    marker_write=1
+  fi
+  if (( marker_write )); then
+    printf '%s\n' "$newhash" | state_write "$appliedhash" || return 1
   fi
 
   # Не помечаем свежий бэкап как пользовательский автоматически: если это
@@ -749,7 +785,9 @@ sources_locked() {
   # становится невидимым, а палитра в current/theme остаётся старой.
   local last_error=
   local -a err_lines=()
-  if [[ -f $state/last-error ]]; then
+  # state/last-error — внешний файл: симлинк увёл бы чтение за пределы state
+  # и показал бы в панели последнюю строку чужого файла.
+  if [[ -f $state/last-error && ! -L $state/last-error ]]; then
     mapfile -t err_lines <"$state/last-error"
     if (( ${#err_lines[@]} > 0 )); then
       last_error=${err_lines[${#err_lines[@]}-1]}
@@ -898,6 +936,9 @@ reset() {
         return 1
       fi
       tmp=
+      # Больше нет хэша применённой генерации: colors.toml восстановлен из
+      # бэкапа/стока и является пользовательской палитрой.
+      rm -f -- "$appliedhash"
     fi
     # source пуст только при отсутствии бэкапа — такой случай выше уже
     # отклонён, поэтому удалять оверлей здесь не нужно.

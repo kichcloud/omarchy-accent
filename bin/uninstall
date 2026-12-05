@@ -187,12 +187,16 @@ fi
 # не давать файлу расти бесконечно (его читает панель через sources).
 record_error() {
   [[ -d $STATE ]] || return 0
+  # Копия санитизации из common.sh: uninstall самодостаточен. ESC из имени
+  # темы/пути не должен менять цвет и курсор текста в панели.
+  local message
+  message=$(LC_ALL=C tr -d '\001-\010\013\014\016-\037\177' <<<"$*")
   local path=$STATE/last-error line
   [[ -L $path ]] && return 0
   local -a keep=()
   if [[ -f $path ]]; then
     while IFS= read -r line; do
-      [[ ${line#* } == "$*" ]] && return 0
+      [[ ${line#* } == "$message" ]] && return 0
       keep+=("$line")
     done <"$path"
   fi
@@ -200,7 +204,7 @@ record_error() {
   {
     if ((${#keep[@]} > 0)); then printf '%s\n' "${keep[@]}"; fi
     date -Is | tr -d '\n'
-    printf ' %s\n' "$*"
+    printf ' %s\n' "$message"
   } | state_write "$path" || true
 }
 
@@ -374,8 +378,14 @@ if command -v flock >/dev/null 2>&1; then
   if ! flock -w 30 9; then
     echo "uninstall: state is busy; try again later" >&2
     record_error "uninstall: state is busy"
+    exec 9>&-
     exit 1
   fi
+  # Та же схема, что в install/wallpaper-colors: лок держит отдельный
+  # процесс, а основная оболочка закрывает fd, чтобы его не унаследовали
+  # внешние команды (и не заблокировали state после выхода uninstall).
+  coproc KEEP_STATE_LOCK { cat >/dev/null; }
+  exec 9>&-
 fi
 
 changed=0

@@ -7,6 +7,7 @@ source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
 # setup_home() не вызывается, поэтому её trap не установлен — убираем TMP сами,
 # в том числе при пропуске теста без установленного quickshell.
 trap 'rm -rf "$TMP"' EXIT
+mkdir -p "$RUNTIME"
 
 if ! command -v quickshell >/dev/null 2>&1; then
   echo "SKIP: quickshell is not installed; FileView runtime test skipped"
@@ -59,7 +60,8 @@ out=$TMP/quickshell.log
 # quickshell работает непрерывно, поэтому timeout корректно завершает его с
 # кодом 124. Нас интересуют только логи: сам запуск не должен падать с ошибкой
 # загрузки QML (код 1) — это ловим отдельной проверкой ниже.
-QT_QPA_PLATFORM=offscreen timeout 10 quickshell -p "$CASE/shell.qml" --no-color >"$out" 2>&1 || true
+HOME="$TMP/home" XDG_RUNTIME_DIR="$RUNTIME" QT_QPA_PLATFORM=offscreen timeout 10 \
+  quickshell -p "$CASE/shell.qml" --no-color >"$out" 2>&1 || true
 
 # JSON.stringify экранирует перевод строки как «\n» — используем -F, чтобы
 # grep не трактовал обратный слеш как escape-последовательность.

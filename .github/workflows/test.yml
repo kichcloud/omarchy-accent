@@ -16,8 +16,10 @@ jobs:
         run: |
           for f in \
             manifest.json BarWidget.qml Service.qml PathUtil.js \
+            README.md LICENSE preview.png i18n/en.json i18n/ru.json \
             bin/install bin/uninstall bin/common.sh bin/wallpaper-colors \
-            bin/colors.jq bin/mode.jq \
+            bin/colors.jq bin/mode.jq bin/migrations/*.sh \
+            .github/workflows/test.yml \
             tests/lib.sh \
             tests/test_shell_behavior.sh tests/test_install_uninstall.sh \
             tests/test_video_frames.sh tests/test_hardening.sh \
@@ -44,6 +46,10 @@ jobs:
             ((.id | test("^[A-Za-z0-9._-]+$")) and ((.id | index("..")) == null)) and
             (.name | type == "string" and length > 0) and
             (.version | type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) and
+            # Фоновый сервис обязан переживать hot-reload: без keepLoaded он
+            # уничтожается при каждом изменении файлов плагина и запускает
+            # uninstall --on-unload с 5-секундным IPC-таймаутом.
+            (.keepLoaded == true) and
             (.kinds | type == "array" and length > 0 and
               index("service") != null and index("bar-widget") != null) and
             (.entryPoints | type == "object") and
@@ -63,6 +69,13 @@ jobs:
           for f in $(jq -r '.entryPoints[]' manifest.json); do
             test -f "$f" && test ! -L "$f"
           done
+          # omarchy plugin validate отвергает симлинки в ЛЮБОМ месте каталога
+          # плагина, а не только в entryPoints. CI обязан ловить то же самое:
+          # иначе манифест проходит проверку, но плагин нельзя установить.
+          if symlinks=$(find . -path ./.git -prune -o -type l -print) && [[ -n $symlinks ]]; then
+            echo "symlinks are not allowed inside a plugin folder: $symlinks" >&2
+            exit 1
+          fi
       - name: Isolated shell and static QML tests
         run: |
           bash tests/test_shell_behavior.sh
@@ -80,13 +93,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
-        run: pacman -Syu --noconfirm --needed bash git jq python3 quickshell qt6-declarative-tools
+        # qt6-declarative-tools не существует в Arch: qmlformat поставляется
+        # вместе с qt6-declarative, который тянется зависимостью quickshell.
+        run: |
+          pacman -Syu --noconfirm --needed bash git jq python3 quickshell
+          command -v quickshell >/dev/null || {
+            echo "quickshell missing: QML runtime tests would silently SKIP" >&2
+            exit 1
+          }
       - name: QML syntax check
         # qmlformat парсит QML, но, в отличие от qmllint, не требует модулей
         # Omarchy (qs.Ui/qs.Commons), которых нет в archlinux:base. Нам важен
         # только exit code: синтаксическая ошибка в BarWidget.qml больше не
         # должна проходить через CI незамеченной.
         run: |
+          # В актуальном qt6-declarative бинарник лежит в /usr/lib/qt6/bin,
+          # а не в PATH: без явного пути шаг падал бы с command not found.
+          export PATH="$PATH:/usr/lib/qt6/bin"
+          command -v qmlformat >/dev/null || {
+            echo "qmlformat missing" >&2
+            exit 1
+          }
           qmlformat BarWidget.qml >/dev/null
           qmlformat Service.qml >/dev/null
       - name: QML runtime tests
