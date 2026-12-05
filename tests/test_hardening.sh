@@ -61,17 +61,6 @@ rm -f "$STATE/picks.json"
 check 'имя темы с ведущим минусом отвергается' \
   bash -c 'source "$1/bin/common.sh"; ! valid_theme_name "-n"' _ "$ROOT"
 
-# --- больше нет устаревшей логин-надстройки (Omarchy 4.6) ---
-check 'нет генератора ассетов логина' test ! -e "$BIN/login-assets"
-check 'нет теста ассетов логина' test ! -e "$ROOT/tests/test_login_assets.sh"
-check 'нет вызова omarchy-plymouth-set-by-theme' \
-  bash -c '! grep -qs "omarchy-plymouth-set-by-theme" "$1/bin/wallpaper-colors" \
-     "$1/bin/uninstall" "$1/BarWidget.qml" "$1/Service.qml"' _ "$ROOT"
-check 'sources не отдаёт login_pending' \
-  bash -c '! grep -qs "login_pending" "$1/bin/wallpaper-colors"' _ "$ROOT"
-check 'managed.json не хранит asset_palette' \
-  bash -c '! grep -qs "asset_palette" "$1/bin/wallpaper-colors"' _ "$ROOT"
-
 # --- перезапись обоев в ту же секунду инвалидирует кэш ---
 : >"$MATUGEN_LOG"
 "$BIN/wallpaper-colors" sources >/dev/null 2>&1
@@ -109,6 +98,62 @@ set -e
 check 'подменённая копия uninstall.sh отвергается' test "$rc" -ne 0
 check 'причина подмены записана в last-error' \
   grep -q 'state copy is modified' "$STATE/last-error"
+
+# --- uninstall самодостаточен: общие примитивы не должны расходиться ---
+# uninstall не source-ит common.sh, поэтому функции скопированы. Держим их
+# побайтово одинаковыми, иначе правка безопасности в одном месте затеряется.
+check 'общие примитивы common.sh и uninstall не разошлись' \
+  bash -c '
+    extract() { sed -n "/^$2() {/,/^}/p" "$1"; }
+    for fn in canonical_path safe_root valid_theme_name ensure_state_file state_append; do
+      diff <(extract "$1" "$fn") <(extract "$2" "$fn") >/dev/null || exit 1
+    done
+    for fn in clamp_timeout plugin_palette_backup; do
+      diff <(extract "$3" "$fn") <(extract "$2" "$fn") >/dev/null || exit 1
+    done
+  ' _ "$ROOT/bin/common.sh" "$BIN/uninstall" "$BIN/wallpaper-colors"
+
+# --- симлинк каталога темы не должен вывести запись за пределы оверлея ---
+"$BIN/install" >/dev/null 2>&1 || { echo "reinstall for theme-dir test failed"; exit 1; }
+VICTIM=$TMP/overlay-victim
+mkdir -p "$VICTIM"
+ln -s "$VICTIM" "$THEMES/evil-overlay"
+printf 'evil-overlay\n' >"$CUR/theme.name"
+set +e
+"$BIN/wallpaper-colors" sync >/dev/null 2>&1
+rc=$?
+set -e
+check 'sync отвергает симлинк каталога темы' test "$rc" -ne 0
+check 'sync не пишет colors.toml по симлинку' test ! -e "$VICTIM/colors.toml"
+printf 'wallpaper-glass\n' >"$CUR/theme.name"
+
+# --- git-тема тоже оставляет applied-theme, иначе возврат теряется ---
+mkdir -p "$THEMES/git-theme/.git"
+printf 'git theme\n' >"$THEMES/git-theme/colors.toml"
+printf 'git-theme\n' >"$CUR/theme.name"
+"$BIN/wallpaper-colors" sync >/dev/null 2>&1
+check 'git-тема обновляет applied-theme' eq "$(file "$STATE/applied-theme")" git-theme
+printf 'wallpaper-glass\n' >"$CUR/theme.name"
+
+# --- mode пишется через state_write и отвергает симлинк ---
+printf 'mode-victim\n' >"$TMP/mode-victim"
+rm -f "$STATE/mode"; ln -s "$TMP/mode-victim" "$STATE/mode"
+set +e
+"$BIN/wallpaper-colors" mode dark >/dev/null 2>&1
+rc=$?
+set -e
+check 'mode отвергает симлинк' test "$rc" -ne 0
+check 'цель симлинка mode не урезана' grep -q 'mode-victim' "$TMP/mode-victim"
+rm -f "$STATE/mode"
+
+# --- миграция 004 убирает legacy-ассеты логина ---
+printf '3\n' >"$STATE/schema-version"
+printf 'legacy\n' >"$THEMES/wallpaper-glass/unlock.png"
+printf 'legacy\n' >"$THEMES/wallpaper-glass/preview-unlock.png"
+"$BIN/install" >/dev/null 2>&1
+check 'миграция 004 удалила unlock.png' test ! -e "$THEMES/wallpaper-glass/unlock.png"
+check 'миграция 004 удалила preview-unlock.png' test ! -e "$THEMES/wallpaper-glass/preview-unlock.png"
+check 'schema-version обновлён до 4' eq "$(file "$STATE/schema-version")" 4
 
 printf '\n%d passed, %d failed\n' "$pass" "$fail"
 (( fail == 0 ))

@@ -532,6 +532,12 @@ publish_cache() {
 }
 
 sync_locked() {
+  # Сервис отличает свою перезапись theme.name от настоящей смены темы.
+  # Заметка пишется в начале ЛЮБОЙ синхронизации — в том числе для git-темы
+  # и выключенной темы. Иначе переход «git-тема → уже перекрашенная тема»
+  # совпадал бы со старой заметкой и sync не запускался.
+  printf '%s\n' "$theme" | state_write "$appliedf" || return 1
+
   is_off && return 0
   from_git && return 0
   need_tools || return 1
@@ -554,6 +560,9 @@ sync_locked() {
     return 1
   fi
 
+  # Оверлей — только обычный каталог под themes. Симлинк увёл бы запись
+  # colors.toml за пределы пользовательского оверлея (в том числе в систему).
+  [[ -L $themes/$theme ]] && { fail "unsafe theme directory: $themes/$theme"; return 1; }
   target=$themes/$theme/colors.toml
   mkdir -p "$themes/$theme"
   backup=$m_backup
@@ -586,11 +595,6 @@ sync_locked() {
     set_managed "$backup" "$newhash" "$kind" || return 1
   fi
 
-  # Сервис отличает свою перезапись theme.name от настоящей смены темы.
-  # Заметка пишется ДО reapply: иначе в момент вызова omarchy theme set
-  # theme.name уже новый, а applied-theme ещё старый, и вотчер решил бы,
-  # что тему сменил пользователь, и запустил бы бесконечный sync.
-  printf '%s\n' "$theme" | state_write "$appliedf" || return 1
   # Если пока мы собирали палитру тему сменили извне, не перезаписываем
   # пользовательский выбор — следующий sync подхватит уже новую тему.
   if [[ $(cat "$cur/theme.name" 2>/dev/null || true) != "$theme" ]]; then
@@ -711,6 +715,7 @@ reset() {
       source=$backup
     fi
     if [[ -n $source ]]; then
+      [[ -L $themes/$theme ]] && { fail "unsafe theme directory: $themes/$theme"; return 1; }
       mkdir -p "$themes/$theme"
       tmp=$(mktemp "$themes/$theme/.colors.XXXXXX")
       if ! cp -f -- "$source" "$tmp" || ! mv -f "$tmp" "$target"; then
@@ -748,8 +753,8 @@ setmode() {
     "") [[ -f $modef ]] && cat "$modef" || echo auto ;;
     auto) rm -f "$modef"; sync ;;
     dark|light)
-      printf '%s\n' "$1" >"$work/mode"
-      mv -f "$work/mode" "$modef"
+      # Единый путь записи state: state_write отвергает симлинк вместо цели.
+      printf '%s\n' "$1" | state_write "$modef" || exit 1
       sync
       ;;
     *) echo "usage: wallpaper-colors mode [auto|dark|light]" >&2; exit 2 ;;

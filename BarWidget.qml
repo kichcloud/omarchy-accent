@@ -105,9 +105,10 @@ Panel {
     root.applying = false
     if (code === 0) root.applyError = ""
     else if (root.applyError === "") root.applyError = msg
-    // Выбор акцента не меняет палитру обоев: достаточно подсветить строку
-    // локально и не перестраивать образцы.
-    if (code !== 0 || refreshColors !== false) root.refresh()
+    // Выбор акцента не меняет палитру обоев, поэтому образцы обычно не
+    // перестраиваем. Но если в панели висит старая ошибка, успешный
+    // pick/mode обязан перечитать sources и убрать её.
+    if (code !== 0 || refreshColors !== false || root.sourceError !== "" || root.stateError !== "") root.refresh()
   }
   function pick(i) {
     if (pickProc.running) return
@@ -177,112 +178,116 @@ Panel {
     anchorItem: button; owner: root; bar: root.bar; open: root.opened
     contentWidth: panel.fittedContentWidth(Style.space(220))
     contentHeight: panel.fittedContentHeight(col.implicitHeight)
+    // Без активного focus target внутри layer-shell Keys.onPressed не срабатывает
+    // (см. KeyboardPanel.qml). PanelKeyCatcher — штатный получатель клавиш.
+    focusTarget: keyCatcher
 
-    // Панель клавиатурная, а кружки и режимы были только мышью. Один общий
-    // индекс на оба ряда; readingKey учитывает RTL. Визуально фокус — тонкая
-    // рамка поверх текущей/обычной, чтобы не спорить с подсветкой выбора.
+    // Один общий индекс на кружки и режимы; RTL и j/k/h/l обрабатывает
+    // PanelKeyCatcher. Индекс ограничивается при укорочении списка цветов.
     property int focusIndex: 0
     readonly property int focusCount: root.rows.length + root.modes.length
+    onFocusCountChanged: {
+      if (focusCount > 0 && focusIndex >= focusCount) focusIndex = focusCount - 1
+    }
     function moveFocus(delta) {
       if (panel.focusCount === 0) return
       panel.focusIndex = (panel.focusIndex + delta + panel.focusCount) % panel.focusCount
     }
     function activateFocused() {
+      if (panel.focusIndex < 0 || panel.focusIndex >= panel.focusCount) return
       if (panel.focusIndex < root.rows.length) root.pick(root.rows[panel.focusIndex].index)
-      else if (panel.focusIndex < panel.focusCount) {
-        root.setMode(root.modes[panel.focusIndex - root.rows.length].id)
-      }
-    }
-    Keys.onPressed: function(event) {
-      var key = Util.readingKey(event)
-      if (key === Qt.Key_Left || key === Qt.Key_Up) { panel.moveFocus(-1); event.accepted = true }
-      else if (key === Qt.Key_Right || key === Qt.Key_Down) { panel.moveFocus(1); event.accepted = true }
-      else if (key === Qt.Key_Enter || key === Qt.Key_Return || key === Qt.Key_Space) {
-        panel.activateFocused(); event.accepted = true
-      }
+      else root.setMode(root.modes[panel.focusIndex - root.rows.length].id)
     }
 
-    Column {
-      id: col
-      anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-      spacing: Style.space(8)
+    PanelKeyCatcher {
+      id: keyCatcher
+      anchors.fill: parent
+      onMoveRequested: function(dx, dy) { panel.moveFocus(dx !== 0 ? dx : dy) }
+      onActivateRequested: panel.activateFocused()
+      onCloseRequested: root.close()
 
-      PanelSectionHeader { text: strings.t("accent"); foreground: root.fg; fontFamily: root.fontFamily }
+      Column {
+        id: col
+        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
+        spacing: Style.space(8)
 
-      T {
-        visible: root.locked; width: parent.width; wrapMode: Text.Wrap; opacity: .6
-        font.pixelSize: Style.font.bodySmall
-        text: strings.t("locked").arg(root.theme)
-      }
+        PanelSectionHeader { text: strings.t("accent"); foreground: root.fg; fontFamily: root.fontFamily }
 
-      Flow {
-        width: col.width
-        spacing: Style.space(10)
-        Repeater {
-          model: root.rows
-          Rectangle {
-            required property var modelData
-            required property int index
-            readonly property bool current: index === root.activeRow
-            readonly property bool interactive: !root.locked || modelData.index < 0
-            readonly property bool keyFocus: panel.focusIndex === index
-            width: Style.space(28); height: width; radius: width / 2
-            color: modelData.color || "transparent"
-            border.width: keyFocus ? Math.max(2, Style.space(2))
-              : current ? Math.max(1, Style.space(2)) : (modelData.color ? 0 : 1)
-            border.color: root.fg
-            opacity: interactive ? (current ? 1 : .85) : .35
-            antialiasing: true
-            MouseArea {
-              anchors.fill: parent; hoverEnabled: true
-              enabled: parent.interactive
-              cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-              onClicked: root.pick(modelData.index)
+        T {
+          visible: root.locked; width: parent.width; wrapMode: Text.Wrap; opacity: .6
+          font.pixelSize: Style.font.bodySmall
+          text: strings.t("locked").arg(root.theme)
+        }
+
+        Flow {
+          width: col.width
+          spacing: Style.space(10)
+          Repeater {
+            model: root.rows
+            Rectangle {
+              required property var modelData
+              required property int index
+              readonly property bool current: index === root.activeRow
+              readonly property bool interactive: !root.locked || modelData.index < 0
+              readonly property bool keyFocus: panel.focusIndex === index
+              width: Style.space(28); height: width; radius: width / 2
+              color: modelData.color || "transparent"
+              border.width: keyFocus ? Math.max(2, Style.space(2))
+                : current ? Math.max(1, Style.space(2)) : (modelData.color ? 0 : 1)
+              border.color: root.fg
+              opacity: interactive ? (current ? 1 : .85) : .35
+              antialiasing: true
+              MouseArea {
+                anchors.fill: parent; hoverEnabled: true
+                enabled: parent.interactive
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: root.pick(modelData.index)
+              }
             }
           }
         }
-      }
 
-      PanelSectionHeader { text: strings.t("mode"); foreground: root.fg; fontFamily: root.fontFamily }
-      Row {
-        width: col.width; spacing: Style.space(6)
-        Repeater {
-          model: root.modes
-          Rectangle {
-            required property var modelData
-            required property int index
-            readonly property bool current: root.mode === modelData.id
-            readonly property bool keyFocus: panel.focusIndex === root.rows.length + index
-            width: (col.width - Style.space(12)) / 3; height: Style.space(28); radius: Style.cornerRadius
-            color: current ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, .14) : "transparent"
-            border.width: keyFocus ? 2 : current ? 1 : 0; border.color: root.fg
-            opacity: root.locked ? .4 : 1
-            T {
-              anchors.centerIn: parent; text: modelData.name
-              font.pixelSize: Style.font.bodySmall; font.bold: current
-            }
-            MouseArea {
-              anchors.fill: parent; hoverEnabled: true
-              enabled: !root.locked
-              cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
-              onClicked: root.setMode(modelData.id)
+        PanelSectionHeader { text: strings.t("mode"); foreground: root.fg; fontFamily: root.fontFamily }
+        Row {
+          width: col.width; spacing: Style.space(6)
+          Repeater {
+            model: root.modes
+            Rectangle {
+              required property var modelData
+              required property int index
+              readonly property bool current: root.mode === modelData.id
+              readonly property bool keyFocus: panel.focusIndex === root.rows.length + index
+              width: (col.width - Style.space(12)) / 3; height: Style.space(28); radius: Style.cornerRadius
+              color: current ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, .14) : "transparent"
+              border.width: keyFocus ? 2 : current ? 1 : 0; border.color: root.fg
+              opacity: root.locked ? .4 : 1
+              T {
+                anchors.centerIn: parent; text: modelData.name
+                font.pixelSize: Style.font.bodySmall; font.bold: current
+              }
+              MouseArea {
+                anchors.fill: parent; hoverEnabled: true
+                enabled: !root.locked
+                cursorShape: enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+                onClicked: root.setMode(modelData.id)
+              }
             }
           }
         }
-      }
 
-      // Статус ниже органов управления: при его появлении панель растёт
-      // вниз, а образцы и кнопки остаются на месте.
-      T {
-        visible: root.loading || root.applying || root.error !== "" || root.stateError !== ""
-        width: parent.width; wrapMode: Text.Wrap
-        color: (root.error !== "" || root.stateError !== "") ? Commons.Color.urgent : root.fg
-        opacity: (root.error !== "" || root.stateError !== "") ? 1 : .6
-        font.pixelSize: Style.font.bodySmall
-        text: {
-          if (root.error !== "") return root.error
-          if (root.stateError !== "") return root.stateError
-          return root.applying ? strings.t("applying") : strings.t("loading")
+        // Статус ниже органов управления: при его появлении панель растёт
+        // вниз, а образцы и кнопки остаются на месте.
+        T {
+          visible: root.loading || root.applying || root.error !== "" || root.stateError !== ""
+          width: parent.width; wrapMode: Text.Wrap
+          color: (root.error !== "" || root.stateError !== "") ? Commons.Color.urgent : root.fg
+          opacity: (root.error !== "" || root.stateError !== "") ? 1 : .6
+          font.pixelSize: Style.font.bodySmall
+          text: {
+            if (root.error !== "") return root.error
+            if (root.stateError !== "") return root.stateError
+            return root.applying ? strings.t("applying") : strings.t("loading")
+          }
         }
       }
     }

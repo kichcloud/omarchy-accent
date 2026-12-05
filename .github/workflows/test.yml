@@ -23,7 +23,10 @@ jobs:
           bash tests/test_video_frames.sh
           bash tests/test_hardening.sh
       - name: Plugin manifest and QML smoke test
-        if: runner.environment == 'self-hosted'
         run: |
-          omarchy plugin validate .
-          omarchy agent look plugin . --out /tmp/omarchy-accent.png
+          if command -v omarchy >/dev/null 2>&1; then
+            omarchy plugin validate .
+            omarchy agent look plugin . --out /tmp/omarchy-accent.png
+          else
+            echo "::warning::omarchy is not installed; QML smoke test skipped"
+          fi

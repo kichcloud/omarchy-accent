@@ -36,7 +36,7 @@ if [[ -L $icons/default ]] && [[ $(readlink -- "$icons/default") == Omarchy-Acce
 fi
 
 # Если gsettings всё ещё помнит удалённую тему, вернуть прежнюю или default.
-if [[ ${WALLPAPER_COLORS_SKIP_TOOLS:-} != 1 ]] && command -v gsettings >/dev/null 2>&1; then
+if command -v gsettings >/dev/null 2>&1; then
   cur=$(timeout 5 gsettings get org.gnome.desktop.interface cursor-theme 2>/dev/null || true)
   cur=${cur//\'/}
   if [[ $cur == Omarchy-Accent* ]]; then

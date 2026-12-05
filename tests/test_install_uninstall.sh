@@ -20,7 +20,7 @@ check 'hyprland.lua не тронут' eq "$(file "$HOME_DIR/.config/hypr/hyprla
 check 'нет cursor-темы' test ! -e "$HOME_DIR/.local/share/icons/Omarchy-Accent"
 check 'нет xsettings-состояния' test ! -e "$STATE/xsettings.pid"
 check 'нет Discord/Glass-ассетов' test ! -e "$ROOT/assets"
-check 'schema-version записан' eq "$(file "$STATE/schema-version")" 3
+check 'schema-version записан' eq "$(file "$STATE/schema-version")" 4
 check 'маркер plugin-id записан' \
   eq "$(file "$STATE/plugin-id")" 'io.github.kichcloud.omarchy-accent'
 

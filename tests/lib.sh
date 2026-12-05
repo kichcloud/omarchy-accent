@@ -96,6 +96,15 @@ exit 0
 SH
   chmod +x "$STUBS/omarchy-notification-send"
 
+  # Миграция 002 спрашивает gsettings о теме курсора. В изолированном HOME
+  # отвечаем заглушкой, чтобы тест не читал и не менял настоящие настройки.
+  cat >"$STUBS/gsettings" <<'SH'
+#!/bin/sh
+[ "$1" = get ] && printf "'default'\n"
+exit 0
+SH
+  chmod +x "$STUBS/gsettings"
+
   cat >"$STUBS/matugen" <<'PY'
 #!/usr/bin/env python3
 import json
@@ -152,7 +161,6 @@ PY
 
   export HOME="$HOME_DIR" PATH="$STUBS:$PATH" LOG \
          MATUGEN_LOG="$TMP/matugen.log" \
-         WALLPAPER_COLORS_SKIP_TOOLS=1 \
          XDG_CONFIG_HOME="$HOME_DIR/.config" \
          XDG_STATE_HOME="$HOME_DIR/.local/state" XDG_RUNTIME_DIR="$RUNTIME"
   [[ $HOME == "$HOME_DIR" && $XDG_CONFIG_HOME == "$HOME_DIR/.config" ]] || {

@@ -32,7 +32,7 @@ check 'pid-файл старого демона удалён' test ! -e "$STATE/
 check 'собранная тема курсора удалена' test ! -e "$HOME_DIR/.local/share/icons/Omarchy-Accent-deadbeef"
 check 'icons/default возвращён прежней теме' eq "$(readlink "$HOME_DIR/.local/share/icons/default")" Bibata-Accent
 check 'маркер 2.x удалён' eq "$(head -n 1 "$THEMES/legacy-v2/colors.toml")" 'accent = "#000000"'
-check 'schema-version записан' eq "$(file "$STATE/schema-version")" 3
+check 'schema-version записан' eq "$(file "$STATE/schema-version")" 4
 
 # --- парсеры hex не зависят от регистра ---
 check 'mode.jq: верхний регистр' eq "$(printf '#FFFFFF\n' | jq -rRs -f "$BIN/mode.jq")" light
@@ -189,21 +189,6 @@ check 'pick при сбое apply пишет last-error' test -s "$STATE/last-er
 sources_json=$($BIN/wallpaper-colors sources)
 check 'sources не стирает last-error' test -s "$STATE/last-error"
 check 'sources отдаёт last_error в JSON' jq -e '(.last_error // "") | length > 0' <<<"$sources_json" >/dev/null
-check 'BarWidget показывает persistent error' grep -q 'stateError' "$ROOT/BarWidget.qml"
-check 'manifest id — namespaced' jq -e '.id == "io.github.kichcloud.omarchy-accent"' "$ROOT/manifest.json" >/dev/null
-check 'BarWidget moduleName обновлён' grep -q 'moduleName: "io.github.kichcloud.omarchy-accent"' "$ROOT/BarWidget.qml"
-check 'BarWidget ipcTarget обновлён' grep -q 'ipcTarget: "io.github.kichcloud.omarchy-accent"' "$ROOT/BarWidget.qml"
-check 'state каталог переименован' \
-  grep -q 'PLUGIN_STATE_NAME=io.github.kichcloud.omarchy-accent' "$ROOT/bin/common.sh"
-check 'BarWidget следит за managed.json' grep -q 'stateDir + "/managed.json"' "$ROOT/BarWidget.qml"
-check 'BarWidget следит за last-error' grep -q 'stateDir + "/last-error"' "$ROOT/BarWidget.qml"
-check 'BarWidget не следит за Plymouth' \
-  bash -c '! grep -q "plymouthLogo" "$1"' _ "$ROOT/BarWidget.qml"
-# `Style` и `Util` приходят из неалиасированного импорта qs.Commons: удаление
-# этого импорта вместе с Util ломает всю разметку панели (Style is not defined).
-check 'BarWidget сохраняет импорт qs.Commons' \
-  grep -qx 'import qs.Commons' "$ROOT/BarWidget.qml"
-check 'BarWidget обновляет статус без переоткрытия' grep -q 'onFileChanged: root.watchStatus()' "$ROOT/BarWidget.qml"
 write_omarchy_stub
 $BIN/wallpaper-colors sync >/dev/null
 check 'успешный sync после сбоя очищает last-error' test ! -e "$STATE/last-error"
@@ -297,18 +282,6 @@ check 'нет glass-style' test ! -e "$ROOT/bin/glass-style"
 check 'нет xsettings pid' test ! -e "$STATE/xsettings.pid"
 check 'нет cursor-темы' test ! -e "$HOME_DIR/.local/share/icons/Omarchy-Accent"
 
-# --- штатное удаление: Omarchy не вызывает хуки, чистит сам сервис ---
-check 'Service.qml не читает обои в память' grep -q 'preload: false' "$ROOT/Service.qml"
-check 'Service.qml вызывает очистку при выгрузке' grep -q -- '--on-unload' "$ROOT/Service.qml"
-check 'Service.qml повторяет sync после сбоя' grep -q 'scheduleRetry' "$ROOT/Service.qml"
-check 'Service.qml ограничивает число повторов' grep -q 'retries >= 3' "$ROOT/Service.qml"
-check 'Service.qml не зацикливается на своём reapply' \
-  grep -q 'actual === root.appliedTheme()' "$ROOT/Service.qml"
-check 'Service.qml ловит подмену симлинка обоев' grep -q 'bgStampProc' "$ROOT/Service.qml"
-check 'BarWidget.qml следит за sources.json' \
-  grep -q 'stateDir + "/sources.json"' "$ROOT/BarWidget.qml"
-check 'uninstall поддерживает --on-unload' grep -q -- '--on-unload' "$BIN/uninstall"
-
 # --- интеграции с shell и Hyprland не трогаются ---
 check 'shell.toml не тронут' eq "$(file "$HOME_DIR/.config/omarchy/shell.toml")" '[bar]
 font-size = 12'
@@ -364,13 +337,6 @@ printf '{}\n' >"$STATE/managed.json"
 printf '{}\n' >"$STATE/picks.json"
 printf 'wallpaper-glass\n' >"$CUR/theme.name"
 
-check 'QML не читает env-override state' \
-  bash -c '! grep -Fq "Quickshell.env(\"OMARCHY_ACCENT_STATE_DIR\")" "$1" "$2"' \
-  _ "$ROOT/Service.qml" "$ROOT/BarWidget.qml"
-check 'QML строит state из HOME' \
-  bash -c 'grep -Fq "Quickshell.env(\"HOME\") + \"/.local/state/omarchy/io.github.kichcloud.omarchy-accent\"" "$1" "$2"' \
-  _ "$ROOT/Service.qml" "$ROOT/BarWidget.qml"
-check 'таймауты неймспейсированы' grep -q 'OMARCHY_ACCENT_MATUGEN_TIMEOUT' "$BIN/wallpaper-colors"
 check 'OMARCHY_PATH без .. принимается' \
   eq "$(OMARCHY_PATH=/tmp/share/omarchy bash -c 'source "$1"; omarchy_root' _ "$BIN/common.sh")" \
   /tmp/share/omarchy

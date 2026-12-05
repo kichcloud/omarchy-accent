@@ -90,8 +90,8 @@ ID плагина — `io.github.kichcloud.omarchy-accent`. Если у вас �
 Omarchy.
 
 После обновления с версий, которые создавали `unlock.png` и
-`preview-unlock.png` в оверлее темы, эти файлы остаются, но больше никем не
-читаются — их можно удалить вручную.
+`preview-unlock.png` в оверлее темы, миграция удаляет эти файлы автоматически
+(они больше никем не читаются).
 
 ## Удаление
 
@@ -144,60 +144,3 @@ omarchy plugin validate .
 
 Тесты используют временный `HOME` и заглушки внешних команд, живые конфиги
 не трогаются.
-
-## Что нельзя менять
-
-Контракт плагина с Omarchy и состояние пользователя. Изменение любого пункта
-ломает перекраску, обновление или удаление.
-
-- **`manifest.json`: `id`, `kinds`, `entryPoints`.** `id` —
-  `io.github.kichcloud.omarchy-accent`; точки входа — `Service.qml` и `BarWidget.qml`.
-  По этим именам Omarchy запускает плагин и хранит его настройки.
-- **Имена и пути точек входа.** `Service.qml`, `BarWidget.qml`, `bin/install`,
-  `bin/wallpaper-colors`, `bin/uninstall`, `bin/colors.jq`, `bin/mode.jq`
-  вызываются по этим путям. При переименовании нужно поправить вызовы в QML и
-  скриптах.
-- **Формат оверлея темы.** Только `~/.config/omarchy/themes/<slug>/colors.toml`.
-  Нельзя писать в `/usr/share/omarchy/themes` или `current/theme` напрямую —
-  это перезапишется при следующем `omarchy theme set`. Файл учитывается в
-  `managed.json` и возвращается из бэкапа при reset/uninstall.
-- **Пути состояния Omarchy.** `theme.name` содержит slug темы, `background` —
-  ссылку на существующий файл обоев. Имя темы проверяется перед использованием
-  как имя каталога.
-- **Каталог состояния и копия `uninstall.sh`.** Она должна оставаться
-  самодостаточной и не читать каталог плагина: `omarchy plugin remove`
-  удаляет каталог, а очистка идёт уже после. `install` обновляет копию до
-  early-exit по версии. При смене формата `sources.json` увеличивайте
-  `cache_schema` (сейчас `4`), иначе старый кэш переиспользуется.
-- **Очистка при выгрузке.** `Component.onDestruction` в `Service.qml` вызывает
-  `uninstall.sh --on-unload`, а скрипт дожидается исчезновения каталога плагина.
-  Без проверки выход из сессии сбрасывал бы палитру; без вызова после
-  `omarchy plugin remove` остались бы state и оверлей.
-- **Маркер git-темы.** `~/.config/omarchy/themes/<slug>/.git` — сигнал
-  «не перекрашивать», в том числе через symlink.
-- **CLI `matugen`.** `matugen image --show-source-colors` для цветов и
-  `matugen color hex --dry-run --json hex` для палитры; фолбэк —
-  `matugen image --source-color-index`. При смене формата вывода правятся
-  `bin/wallpaper-colors` и `bin/colors.jq`.
-- **Видео-обои.** `matugen` не умеет открывать mp4 (падает в `material-colors`
-  при определении формата), поэтому `resolve_matugen_image()` извлекает кадр
-  на 10% и кэширует его в `$state/frames` по пути + mtime + размеру + inode
-  видео. В `matugen` уходит кадр, а `$image` остаётся видео: кэш палитр,
-  `picks.json` и `managed.json` ключуются по видеофайлу. Конвертер —
-  `ffmpegthumbnailer` (как в стоковом `omarchy-menu-images`), фолбэк —
-  `ffmpeg` + `ffprobe`. Кадр проверяется на симлинки, запись идёт через
-  temp + `mv`.
-- **Режим переприменения.** `OMARCHY_THEME_SKIP_BACKGROUND=1` обязателен при
-  `omarchy theme set` из плагина — иначе сбросится обои пользователя.
-- **Логика watcher'ов.** `Service.qml` не должен дёргать sync, пока он уже
-  идёт: `reapply` сам переписывает `theme.name`, и это зациклилось бы. Настоящая
-  смена темы ловится через `background`. Ретрай после сбоя ограничен тремя
-  попытками.
-- **Экран логина.** `sources` обязан отдавать `last_error`; `BarWidget` следит
-  за `managed.json`, `last-error` и `sources.json`. Цвета входа обновляются
-  стоковым `omarchy theme set` через `omarchy-theme-set-splash`; плагин не
-  должен ни запускать `omarchy-plymouth-set-by-theme`, ни писать в
-  `/var/lib/omarchy/login` или на ESP.
-- **Границы привилегий.** Никаких `NOPASSWD`, sudoers, демонов и записи в
-  системные каталоги со стороны плагина. Повышение прав при смене темы —
-  часть стоковой цепочки Omarchy и остаётся за ней.
