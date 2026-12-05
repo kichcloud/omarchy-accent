@@ -58,6 +58,29 @@ check 'sources при битом picks.json не роняет bash' \
   bash -c '! grep -q "unbound variable" "$1"' _ "$TMP/picks.err"
 rm -f "$STATE/picks.json"
 
+# --- сбой jq при записи managed.json не должен подменить его пустым ---
+# Раньше `jq ... "$managed" | state_write "$managed"` коммитил пустой файл
+# при падении jq, после чего uninstall отказывался восстанавливать тему.
+"$BIN/install" >/dev/null 2>&1 || { echo "reinstall for jq failure failed"; exit 1; }
+printf 'stale palette\n' >"$THEMES/wallpaper-glass/colors.toml"
+jq_before=$(cat "$STATE/managed.json")
+cat >"$STUBS/jq" <<SH
+#!/bin/sh
+for a in "\$@"; do [ "\$a" = k ] && exit 7; done
+exec /usr/bin/jq "\$@"
+SH
+chmod +x "$STUBS/jq"
+set +e
+"$BIN/wallpaper-colors" pick 1 >/dev/null 2>"$TMP/jq-fail.err"
+rc=$?
+set -e
+check 'pick при сбое jq завершается ошибкой' test "$rc" -ne 0
+check 'pick при сбое jq сохраняет managed.json' eq "$(cat "$STATE/managed.json")" "$jq_before"
+check 'pick при сбое jq сохраняет валидный JSON' \
+  /usr/bin/jq -e . "$STATE/managed.json" >/dev/null 2>&1
+rm -f "$STUBS/jq"
+rm -f "$STATE/last-error"
+
 # --- ведущий '-' в имени темы опасен для внешних команд ---
 check 'имя темы с ведущим минусом отвергается' \
   bash -c 'source "$1/bin/common.sh"; ! valid_theme_name "-n"' _ "$ROOT"
@@ -510,5 +533,47 @@ check 'uninstall при устаревшем enabled=true следует shell.j
 check 'uninstall при устаревшем ответе shell удалил state' test ! -d "$STATE"
 printf '%s\n' "$ORIGINAL_SHELL_JSON" >"$HOME_DIR/.config/omarchy/shell.json"
 write_omarchy_shell_stub
+
+# --- uninstall: унаследованный STATE_DIR не подменяет каталог бэкапов ---
+# Раньше resolve_backup()/safe_backup_file() брали base из `${STATE_DIR:-$STATE}`,
+# поэтому env STATE_DIR позволял подсунуть чужой colors.toml при выгрузке.
+"$BIN/install" >/dev/null 2>&1 || exit 1
+EVIL=$TMP/evil-state
+mkdir -p "$EVIL/backups"
+printf 'EVIL-PALETTE\naccent = "#ffff00"\n' >"$EVIL/backups/evil.toml"
+jq -n --arg b "$EVIL/backups/evil.toml" \
+  '{"wallpaper-glass":{backup:$b,hash:"",image:"",backup_kind:"user"}}' >"$STATE/managed.json"
+printf 'SAFE-PALETTE\n' >"$THEMES/wallpaper-glass/colors.toml"
+printf '{"bar":{"layout":{"right":[]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
+rm -rf "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
+set +e
+STATE_DIR="$EVIL" "$STATE/uninstall.sh" --on-unload >/dev/null 2>&1
+rc=$?
+set -e
+check 'uninstall с подложным STATE_DIR не меняет палитру' \
+  grep -q 'SAFE-PALETTE' "$THEMES/wallpaper-glass/colors.toml"
+check 'uninstall с подложным STATE_DIR не копирует чужой файл' \
+  bash -c '! grep -q EVIL-PALETTE "$1"' _ "$THEMES/wallpaper-glass/colors.toml"
+check 'uninstall с подложным STATE_DIR отказывается и сохраняет state' \
+  bash -c 'test "$1" -ne 0 && test -d "$2"' _ "$rc" "$STATE"
+printf '%s\n' "$ORIGINAL_SHELL_JSON" >"$HOME_DIR/.config/omarchy/shell.json"
+mkdir -p "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
+
+# --- reset: пустой backup + исчезнувший сток не должен молча оставлять оверлей ---
+# До переключения use_stock guard был, после переключения — нет: reset
+# возвращал 0, но тема оставалась перекрашенной.
+"$BIN/install" >/dev/null 2>&1 || exit 1
+mkdir -p "$TMP/empty-omarchy/themes"
+printf 'STUCK-PALETTE\naccent = "#00ff00"\n' >"$THEMES/wallpaper-glass/colors.toml"
+printf '{"wallpaper-glass":{"backup":"","hash":"","image":"","backup_kind":"stock"}}\n' >"$STATE/managed.json"
+rm -f "$STATE/off"
+set +e
+out=$(OMARCHY_PATH="$TMP/empty-omarchy" "$BIN/wallpaper-colors" reset 2>&1)
+rc=$?
+set -e
+check 'reset с пустым бэкапом и исчезнувшим стоком возвращает ошибку' test "$rc" -ne 0
+check 'reset сохраняет перекрашенный оверлей при отсутствии источника' \
+  grep -q 'STUCK-PALETTE' "$THEMES/wallpaper-glass/colors.toml"
+check 'reset объясняет отказ' grep -q 'no backup to restore' <<<"$out"
 
 report

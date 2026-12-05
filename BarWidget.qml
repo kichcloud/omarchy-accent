@@ -1,7 +1,6 @@
 import QtQuick
 import Quickshell
 import Quickshell.Io
-import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
 import "PathUtil.js" as PathUtil
@@ -58,16 +57,17 @@ Panel {
     { id: "light", name: strings.t("mode.light") }
   ]
 
-  // Бюджет завершения повторяет clamp_timeout в wallpaper-colors: watchdog
-  // не должен обрывать легитимный pick/mode (matugen + omarchy theme set).
+  // Бюджет завершения повторяет clamp_timeout в wallpaper-colors с запасом на
+  // все вызовы (источники, палитры по каждому источнику, видео-кадр, два flock).
+  // Watchdog не должен обрывать легитимный pick/mode: иначе теряется результат.
   function cliTimeout(name, fallback, lo, hi) {
     var raw = Quickshell.env(name) || ""
     if (!/^[0-9]{1,6}$/.test(raw)) return fallback
     var v = parseInt(raw, 10)
     return (v >= lo && v <= hi) ? v : fallback
   }
-  readonly property int cliBudget: 6 * cliTimeout("OMARCHY_ACCENT_MATUGEN_TIMEOUT", 20, 1, 300)
-    + cliTimeout("OMARCHY_ACCENT_THEME_TIMEOUT", 180, 1, 600) + 30
+  readonly property int cliBudget: 16 * cliTimeout("OMARCHY_ACCENT_MATUGEN_TIMEOUT", 20, 1, 300)
+    + cliTimeout("OMARCHY_ACCENT_THEME_TIMEOUT", 180, 1, 600) + 100
 
   component T: Text {
     textFormat: Text.PlainText
@@ -273,6 +273,10 @@ Panel {
     stderr: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        // watchdog мог финализировать apply раньше, чем закрылся stderr.
+        // Поздний (часто безобидный) вывод не должен перетирать уже
+        // показанную ошибку и сделанный ею refresh.
+        if (pickProc.finalized) return
         var s = String(text || "").trim()
         if (s) root.applyError = s
         pickProc.stderrDone = true
@@ -304,6 +308,8 @@ Panel {
     stderr: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
+        // См. pickProc: ошибку watchdog'а нельзя перетирать поздним stderr.
+        if (setModeProc.finalized) return
         var s = String(text || "").trim()
         if (s) root.applyError = s
         setModeProc.stderrDone = true
@@ -346,11 +352,16 @@ Panel {
   // панели по истечении того же бюджета, что и у сервиса.
   Timer {
     id: applyDoneWatchdog
-    interval: 330000
+    // Интервал задаётся в run() из cliBudget; статичное значение здесь
+    // было бы мёртвым кодом и расходилось бы с таймаутами CLI.
     repeat: false
     onTriggered: {
       var p = root.activeProc
       if (p === null || p.started === false || p.finalized) return
+      // Как и в остальных watchdog'ах плагина: сброс running убивает
+      // зависший процесс и снимает блокировку busy(), иначе панель
+      // осталась бы заблокированной до его реального выхода.
+      p.running = false
       p.exitCode = 1
       p.exited = true
       p.stderrDone = true
@@ -379,15 +390,42 @@ Panel {
     focusTarget: keyCatcher
 
     // Один общий индекс на кружки и режимы; RTL и j/k/h/l обрабатывает
-    // PanelKeyCatcher. Индекс ограничивается при укорочении списка цветов.
+    // PanelKeyCatcher. При фоновом изменении числа образцов фокус должен
+    // оставаться на том же УЗОРЕ/РЕЖИМЕ, а не съезжать на соседний.
     property int focusIndex: 0
     readonly property int focusCount: root.rows.length + root.modes.length
-    onFocusCountChanged: {
-      if (focusCount > 0 && focusIndex >= focusCount) focusIndex = focusCount - 1
+    property int previousRowsLength: 0
+
+    Component.onCompleted: previousRowsLength = root.rows.length
+
+    function syncFocusRange() {
+      var oldRows = previousRowsLength
+      var newRows = root.rows.length
+      var count = panel.focusCount
+      if (count <= 0) {
+        panel.focusIndex = 0
+      } else {
+        // Фокус был в области режимов — сохраняем выбранный режим,
+        // сдвинув индекс на изменение числа образцов.
+        if (oldRows > 0 && panel.focusIndex >= oldRows) {
+          var modeIdx = panel.focusIndex - oldRows
+          panel.focusIndex = Math.min(count - 1, newRows + modeIdx)
+        }
+        if (panel.focusIndex >= count) panel.focusIndex = count - 1
+        if (panel.focusIndex < 0) panel.focusIndex = 0
+      }
+      previousRowsLength = newRows
     }
+    onFocusCountChanged: panel.syncFocusRange()
+    // Наблюдатель за числом образцов: Connections нельзя положить внутрь
+    // KeyboardPanel (его contentItem принимает только QQuickItem).
+    property int rowsWatch: root.rows.length
+    onRowsWatchChanged: panel.syncFocusRange()
+
     function moveFocus(delta) {
       if (panel.focusCount === 0) return
-      panel.focusIndex = (panel.focusIndex + delta + panel.focusCount) % panel.focusCount
+      // JS-остаток от отрицательного числа отрицателен — нормализуем.
+      panel.focusIndex = ((panel.focusIndex + delta) % panel.focusCount + panel.focusCount) % panel.focusCount
     }
     function activateFocused() {
       if (panel.focusIndex < 0 || panel.focusIndex >= panel.focusCount) return
@@ -428,6 +466,9 @@ Panel {
               readonly property bool keyFocus: panel.focusIndex === index
               width: Style.space(28); height: width; radius: width / 2
               color: modelData.color || "transparent"
+              // Раньше name в rows не использовался: подключаем его к
+              // доступности, чтобы образцы были подписаны для скринридеров.
+              Accessible.name: modelData.name
               border.width: keyFocus ? Math.max(2, Style.space(2))
                 : current ? Math.max(1, Style.space(2)) : (modelData.color ? 0 : 1)
               border.color: root.fg

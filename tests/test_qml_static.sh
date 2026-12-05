@@ -120,16 +120,60 @@ check 'Service: watchdog-и считаются из CLI-таймаутов' \
 check 'Service: cliBudget строится из CLI-таймаутов с запасом' \
   bash -c '
     e=$(sed -n "/readonly property int cliBudget:/,/cliTimeout(\"OMARCHY_ACCENT_THEME_TIMEOUT\"/p" "$1" | tr "\n" " ")
-    grep -Fq "6 * cliTimeout(\"OMARCHY_ACCENT_MATUGEN_TIMEOUT\", 20" <<<"$e" &&
+    grep -Fq "16 * cliTimeout(\"OMARCHY_ACCENT_MATUGEN_TIMEOUT\", 20" <<<"$e" &&
     grep -Fq "cliTimeout(\"OMARCHY_ACCENT_THEME_TIMEOUT\", 180" <<<"$e" &&
-    grep -Fq "+ 30" <<<"$e" &&
-    test $((6 * 20 + 180 + 30)) -gt $((20 + 2 * 20 + 180))
+    grep -Fq "+ 100" <<<"$e" &&
+    # Бюджет должен покрывать худший путь: 4 источника + 6 доп. вызовов CLI.
+    test $((16 * 20 + 180 + 100)) -ge $((10 * 20 + 180 + 30))
   ' _ "$ROOT/Service.qml"
+# Обе точки входа считают бюджет одинаково: иначе панель и сервис будут
+# прерывать одну и ту же команду в разные моменты.
+check 'BarWidget и Service: одинаковая формула cliBudget' \
+  bash -c '
+    for f in "$1/Service.qml" "$1/BarWidget.qml"; do
+      grep -Fq "16 * cliTimeout(\"OMARCHY_ACCENT_MATUGEN_TIMEOUT\", 20" "$f" || exit 1
+      grep -Fq "+ 100" "$f" || exit 1
+    done
+  ' _ "$ROOT"
 check 'Service: periodic stat защищён timeout' \
   grep -q "timeout --kill-after=5s 5 stat" "$ROOT/Service.qml"
 
 # BarWidget не должен показывать дробный/запредельный индекс как выбранный.
 check 'BarWidget: active ограничен и округлён' \
   grep -q 'Math.floor(Number(r.active))' "$ROOT/BarWidget.qml"
+
+# Регрессия: watchdog завершения обязан убивать зависший процесс. Без
+# p.running=false busy() остаётся true и панель навсегда теряет pick/mode,
+# хотя сам watchdog уже показал ошибку.
+check 'BarWidget: watchdog завершения снимает running' \
+  bash -c '
+    s=$(sed -n "/id: applyDoneWatchdog/,/^  }/p" "$1")
+    grep -q "p.running = false" <<<"$s"
+  ' _ "$ROOT/BarWidget.qml"
+# Статичный интервал перезаписывается в run() — мёртвый код и источник
+# рассинхрона с таймаутами CLI (было 330000 при бюджете 330 с).
+check 'BarWidget: нет захардкоженного интервала watchdog' \
+  bash -c '! grep -q "interval: 330000" "$1"' _ "$ROOT/BarWidget.qml"
+check 'BarWidget: нет неиспользуемого импорта qs.Commons' \
+  bash -c 'test "$(grep -cx "import qs.Commons" "$1")" -eq 0' _ "$ROOT/BarWidget.qml"
+# Поздний stderr не должен перетирать ошибку, уже показанную watchdog'ом.
+check 'BarWidget: stderr не перетирает финализированную ошибку' \
+  bash -c '
+    grep -q "if (pickProc.finalized) return" "$1" &&
+    grep -q "if (setModeProc.finalized) return" "$1"
+  ' _ "$ROOT/BarWidget.qml"
+# Фокус должен сохранять выбранный режим при изменении числа образцов.
+check 'BarWidget: фокус пересчитывается при смене rows' \
+  bash -c '
+    grep -q "function syncFocusRange" "$1" &&
+    grep -q "onRowsWatchChanged" "$1" &&
+    grep -q "Accessible.name" "$1"
+  ' _ "$ROOT/BarWidget.qml"
+# Install не должен запускать второй sync из-за не сброшенного pending.
+check 'Service: pending сбрасывается после успешного install' \
+  bash -c '
+    s=$(sed -n "/function finishInstall/,/^  }/p" "$1")
+    grep -q "root.pending = false" <<<"$s"
+  ' _ "$ROOT/Service.qml"
 
 report

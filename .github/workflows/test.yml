@@ -48,7 +48,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Dependencies
-        run: pacman -Syu --noconfirm --needed bash git jq python3 quickshell
+        run: pacman -Syu --noconfirm --needed bash git jq python3 quickshell qt6-declarative-tools
+      - name: QML syntax check
+        # qmlformat парсит QML, но, в отличие от qmllint, не требует модулей
+        # Omarchy (qs.Ui/qs.Commons), которых нет в archlinux:base. Нам важен
+        # только exit code: синтаксическая ошибка в BarWidget.qml больше не
+        # должна проходить через CI незамеченной.
+        run: |
+          qmlformat BarWidget.qml >/dev/null
+          qmlformat Service.qml >/dev/null
       - name: QML runtime tests
         run: |
           bash tests/test_qml_runtime.sh

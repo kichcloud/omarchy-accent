@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.kichcloud.omarchy-accent",
   "name": "Omarchy Accent",
-  "version": "5.7.1",
+  "version": "5.7.3",
   "keepLoaded": true,
   "author": "Aditya Miskin, Jean Alvarado, kichcloud (rewrite)",
   "license": "MIT",

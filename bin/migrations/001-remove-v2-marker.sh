@@ -13,7 +13,8 @@ for theme in "$THEMES_DIR"/*; do
   # guard, как в миграции 004 и в основном коде плагина.
   [[ -d $theme && ! -L $theme ]] || continue
   file=$theme/colors.toml
-  [[ -f $file ]] || continue
+  # -f разыменовывает симлинк: чтение ушло бы за пределы оверлея.
+  [[ -f $file && ! -L $file ]] || continue
   IFS= read -r first <"$file" || true
   [[ $first == "$OLD_MARKER" ]] || continue
   tmp=$(mktemp "$theme/.colors.migrate.XXXXXX")

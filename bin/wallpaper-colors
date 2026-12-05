@@ -221,10 +221,17 @@ set_managed() {
   [[ -n $m_kind ]] && kind=$m_kind
   # Единый путь записи: state_write отвергает симлинк и необычную цель
   # (каталог) вместо файла и сам выставляет 600.
+  # jq читает тот же файл, который перезаписывает state_write. Прямой пайп
+  # опасен: при сбое jq (TOCTOU-правка, OOM, сигнал) на вход state_write
+  # придёт пустота и managed.json будет подменён пустым файлом. Сначала
+  # получаем результат в $work, проверяем его и только затем делаем mv.
+  local out=$work/managed.new
   jq --arg t "$theme" --arg b "$backup" --arg h "$hash" --arg i "$image" \
     --arg k "$kind" \
     '.[$t] = {backup:$b, hash:$h, image:$i, backup_kind:$k}' \
-    "$managed" | state_write "$managed" || return 1
+    "$managed" >"$out" || return 1
+  [[ -s $out ]] || return 1
+  state_write "$managed" <"$out" || return 1
 }
 
 # Откуда взят бэкап: из стоковой темы или из пользовательского оверлея.
@@ -260,7 +267,11 @@ backup_kind_for() {
   fi
 }
 drop_managed() {
-  jq --arg t "$theme" 'del(.[$t])' "$managed" | state_write "$managed" || return 1
+  # См. set_managed: сначала результат в $work, потом проверка на пустоту.
+  local out=$work/managed.new
+  jq --arg t "$theme" 'del(.[$t])' "$managed" >"$out" || return 1
+  [[ -s $out ]] || return 1
+  state_write "$managed" <"$out" || return 1
 }
 # Один процесс вместо конвейера sha256sum | cut.
 file_hash() {
@@ -281,7 +292,7 @@ resolve_backup() {
   [[ -n $path ]] || return 0
   # Легитимные бэкапы всегда лежат в state/backups. При переносе state
   # managed.json ещё ссылается на старый путь — ищем копию по имени здесь.
-  candidate=${STATE_DIR:-${STATE:-}}/backups/${path##*/}
+  candidate=$STATE_DIR/backups/${path##*/}
   [[ -f $candidate && ! -L $candidate ]] && { printf '%s\n' "$candidate"; return 0; }
   printf '%s\n' "$path"
 }
@@ -741,6 +752,15 @@ sources_locked() {
 
 sources() { lock_and_read && sources_locked; }
 
+# Атомарная перезапись picks.json: jq читает тот же файл, который затем
+# подменяет state_write. Прямой пайп стёр бы файл при сбое jq.
+rewrite_picks() {
+  local out=$work/picks.new
+  jq "$@" "$picks" >"$out" || return 1
+  [[ -s $out ]] || return 1
+  state_write "$picks" <"$out" || return 1
+}
+
 pick() {
   local n
   if ! n=$(parse_index "${1:-}"); then
@@ -766,11 +786,11 @@ pick() {
   prev_pick=$(picked) || return 1
   if [[ $n == 0 ]]; then
     if [[ $prev_pick != 0 ]]; then
-      jq --arg i "$image" 'del(.[$i])' "$picks" | state_write "$picks" ||
+      rewrite_picks --arg i "$image" 'del(.[$i])' ||
         { fail "could not update $picks"; return 1; }
     fi
   elif [[ $prev_pick != $n ]]; then
-    jq --arg i "$image" --argjson n "$n" '.[$i] = $n' "$picks" | state_write "$picks" ||
+    rewrite_picks --arg i "$image" --argjson n "$n" '.[$i] = $n' ||
       { fail "could not update $picks"; return 1; }
   fi
   # Снимаем off только после успешной записи выбора: при ошибке jq тема
@@ -832,6 +852,14 @@ reset() {
     # случае источником становится путь из managed.json, и он обязан пройти
     # тот же guard. Иначе backup_kind:"stock" + отсутствующий сток давали бы
     # чтение произвольного файла в оверлей темы.
+    # Отдельно повторяем проверку ПУСТОГО бэкапа: раньше она была только до
+    # переключения use_stock, поэтому backup_kind:"stock" с пустым backup и
+    # исчезнувшим стоком давал reset с кодом 0, но перекрашенный оверлей.
+    if (( ! use_stock )) && [[ -z $backup && -f $target ]]; then
+      fail "no backup to restore for '$theme'; keeping $target"
+      return 1
+    fi
+    # Путь из managed.json тоже проверяем заново после переключения use_stock.
     if (( ! use_stock )) && [[ -n $backup ]]; then
       if ! safe_backup_file "$backup"; then
         fail "unsafe backup for '$theme': $backup"
@@ -868,8 +896,17 @@ reset() {
   fi
 
   if ! is_off; then
-    { [[ -f $off ]] && cat -- "$off" || true; printf '%s\n' "$theme"; } |
-      state_write "$off" || return 1
+    # Раньше отказ cat маскировался `|| true`, и reset одной темы стирал
+    # пометки off всех остальных. Если файл есть, но не читается — отказываем.
+    local -a off_lines=()
+    if [[ -f $off || -L $off ]]; then
+      [[ -r $off ]] || { fail "could not read $off"; return 1; }
+      mapfile -t off_lines <"$off" || { fail "could not read $off"; return 1; }
+    fi
+    {
+      if ((${#off_lines[@]} > 0)); then printf '%s\n' "${off_lines[@]}"; fi
+      printf '%s\n' "$theme"
+    } | state_write "$off" || return 1
   fi
 
   if (( managed_theme )); then

@@ -101,7 +101,7 @@ safe_root() {
 
 # Копия safe_backup_file из common.sh: uninstall самодостаточен.
 safe_backup_file() {
-  local p=$1 base=${STATE_DIR:-${STATE:-}}
+  local p=$1 base=$STATE_DIR
   [[ $p == /* ]] || return 1
   [[ /$p/ == */../* ]] && return 1
   # Путь из managed.json — внешние данные. Читать разрешаем только обычные
@@ -157,6 +157,11 @@ if ! state_dir_is_ours; then
   echo "uninstall: refusing to clean up unexpected state directory: $STATE" >&2
   exit 1
 fi
+# STATE_DIR здесь — собственная проверенная копия $STATE, а не значение из
+# окружения. Общий STATE_DIR намеренно игнорируется: унаследованная переменная
+# иначе подменила бы каталог бэкапов и позволила бы скопировать чужой файл
+# в colors.toml активной темы.
+STATE_DIR=$STATE
 
 on_unload=0
 if [[ $mode == --on-unload ]]; then
@@ -194,7 +199,8 @@ resolve_backup() {
   [[ -n $path ]] || return 0
   # Легитимные бэкапы всегда лежат в state/backups. При переносе state
   # managed.json ещё ссылается на старый путь — ищем копию по имени здесь.
-  candidate=${STATE_DIR:-${STATE:-}}/backups/${path##*/}
+  # Путь строится из проверенного $STATE_DIR (копия $STATE), а не из env.
+  candidate=$STATE_DIR/backups/${path##*/}
   [[ -f $candidate && ! -L $candidate ]] && { printf '%s\n' "$candidate"; return 0; }
   printf '%s\n' "$path"
 }
@@ -329,6 +335,18 @@ if ! plugin_marker_is_ours; then
 fi
 
 if command -v flock >/dev/null 2>&1; then
+  # install держит install.lock на всём запуске (включая запись uninstall.sh
+  # и хэша) и только внутри вызывает wallpaper-colors, который берёт lock.
+  # Проверяем install.lock ПЕРВЫМ и сразу отпускаем: удержание обоих локов
+  # создало бы взаимоблокировку с дочерним sync.
+  if [[ -e $STATE/install.lock && ! -L $STATE/install.lock ]]; then
+    exec 10<>"$STATE/install.lock"
+    if ! flock -w 30 10; then
+      echo "uninstall: install is running; try again later" >&2
+      exit 1
+    fi
+    exec 10>&-
+  fi
   if ! ensure_state_file "$STATE/lock"; then
     echo "uninstall: unsafe lock file in state" >&2
     exit 1
@@ -344,6 +362,9 @@ fi
 
 changed=0
 failed=0
+# restore_theme может успешно завершиться, не скопировав ничего (пустой
+# бэкап без оверлея). reapply нужен только когда файл реально изменён.
+theme_restored=0
 
 restore_theme() {
   local theme=$1 backup=$2 kind=${3:-} target tmp source stock use_stock=0
@@ -407,6 +428,7 @@ restore_theme() {
       rm -f "$tmp"
       return 1
     fi
+    theme_restored=1
   fi
   # source пуст только при отсутствии бэкапа — такой случай выше уже
   # отклонён, поэтому удалять оверлей здесь не нужно.
@@ -450,8 +472,9 @@ if [[ -f $STATE/managed.json ]]; then
         IFS= read -r -d '' kind; do
     [[ -n $theme ]] || continue
     (( processed++ ))
+    theme_restored=0
     if restore_theme "$theme" "$backup" "$kind"; then
-      changed=1
+      (( theme_restored )) && changed=1
     else
       failed=1
     fi

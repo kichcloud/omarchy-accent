@@ -38,10 +38,14 @@ Item {
     var v = parseInt(raw, 10)
     return (v >= lo && v <= hi) ? v : fallback
   }
-  // 6 * matugen: source colors, палитры по каждому источнику, извлечение кадра
-  // и запас. Плюс theme set и 30 с на запись state/копирование файлов.
-  readonly property int cliBudget: 6 * cliTimeout("OMARCHY_ACCENT_MATUGEN_TIMEOUT", 20, 1, 300)
-    + cliTimeout("OMARCHY_ACCENT_THEME_TIMEOUT", 180, 1, 600) + 30
+  // Худший путь CLI: извлечение кадра видео (ffprobe + ffmpeg), исходные цвета,
+  // неудавшийся `matugen color` с фолбэком на `matugen image` для КАЖДОГО
+  // источника, theme set и два flock по 30 с (state + omarchy theme set).
+  // Число источников заранее неизвестно: берём 16 с запасом (у matugen обычно
+  // 4–6). Watchdog обязан быть НЕ короче суммы внутренних таймаутов CLI,
+  // иначе он прервёт легитимный install/sync и потеряет результат.
+  readonly property int cliBudget: 16 * cliTimeout("OMARCHY_ACCENT_MATUGEN_TIMEOUT", 20, 1, 300)
+    + cliTimeout("OMARCHY_ACCENT_THEME_TIMEOUT", 180, 1, 600) + 100
 
   // Сбой apply не должен ждать следующей смены темы или обоев. Задержка
   // растёт экспоненциально и упирается в 60 с, чтобы сломанный matugen не
@@ -86,6 +90,10 @@ Item {
     }
     root.retries = 0
     root.installed = true
+    // Pending мог быть поставлен retryTimer, пока шёл install. Свежий sync
+    // прочитает реальное состояние, поэтому флаг сбрасываем: иначе finishSync
+    // запустил бы второй полный пересчёт палитры подряд.
+    root.pending = false
     root.sync()
   }
 
