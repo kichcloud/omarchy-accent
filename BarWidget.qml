@@ -28,7 +28,11 @@ Panel {
   property bool locked: false
   property bool loading: false
   property bool applying: false
-  property string error: ""
+  // Два независимых канала ошибок: повторное чтение sources не должно
+  // стирать сообщение о неудачном pick/mode (раньше стирало через 300 мс).
+  property string sourceError: ""
+  property string applyError: ""
+  readonly property string error: root.applyError !== "" ? root.applyError : root.sourceError
   // Ошибка из state/last-error: её пишет sync, а не чтение панели. Отдельное
   // свойство, чтобы stderr Processes и persistent error не перетирали друг друга.
   property string stateError: ""
@@ -94,12 +98,13 @@ Panel {
     onFileChanged: root.watchStatus()
   }
   function run(proc, args) {
-    root.applying = true; root.error = ""
+    root.applying = true; root.applyError = ""
     proc.command = [root.bin].concat(args); proc.running = true
   }
   function finish(code, msg, refreshColors) {
     root.applying = false
-    if (code !== 0 && root.error === "") root.error = msg
+    if (code === 0) root.applyError = ""
+    else if (root.applyError === "") root.applyError = msg
     // Выбор акцента не меняет палитру обоев: достаточно подсветить строку
     // локально и не перестраивать образцы.
     if (code !== 0 || refreshColors !== false) root.refresh()
@@ -125,25 +130,25 @@ Panel {
           let r = JSON.parse(String(text || "").trim())
           root.colors = r.colors; root.theme = r.theme; root.mode = r.mode || "auto"
           root.locked = r.locked; root.active = r.active
-          root.error = ""
+          root.sourceError = ""
           root.stateError = String(r.last_error || "")
-        } catch (e) { root.error = strings.t("error.colors") }
+        } catch (e) { root.sourceError = strings.t("error.colors") }
       }
     }
     stderr: StdioCollector {
       waitForEnd: true
-      onStreamFinished: { var s = String(text || "").trim(); if (s) root.error = s }
+      onStreamFinished: { var s = String(text || "").trim(); if (s) root.sourceError = s }
     }
     onExited: function(code) {
       root.loading = false
-      if (code !== 0 && root.error === "") root.error = strings.t("error.colors")
+      if (code !== 0 && root.sourceError === "") root.sourceError = strings.t("error.colors")
     }
   }
   Process {
     id: pickProc
     stderr: StdioCollector {
       waitForEnd: true
-      onStreamFinished: { var s = String(text || "").trim(); if (s) root.error = s }
+      onStreamFinished: { var s = String(text || "").trim(); if (s) root.applyError = s }
     }
     onExited: function(code) { root.finish(code, strings.t("error.apply"), false) }
   }
@@ -151,7 +156,7 @@ Panel {
     id: setModeProc
     stderr: StdioCollector {
       waitForEnd: true
-      onStreamFinished: { var s = String(text || "").trim(); if (s) root.error = s }
+      onStreamFinished: { var s = String(text || "").trim(); if (s) root.applyError = s }
     }
     onExited: function(code) { root.finish(code, strings.t("error.mode")) }
   }
@@ -172,6 +177,30 @@ Panel {
     anchorItem: button; owner: root; bar: root.bar; open: root.opened
     contentWidth: panel.fittedContentWidth(Style.space(220))
     contentHeight: panel.fittedContentHeight(col.implicitHeight)
+
+    // Панель клавиатурная, а кружки и режимы были только мышью. Один общий
+    // индекс на оба ряда; readingKey учитывает RTL. Визуально фокус — тонкая
+    // рамка поверх текущей/обычной, чтобы не спорить с подсветкой выбора.
+    property int focusIndex: 0
+    readonly property int focusCount: root.rows.length + root.modes.length
+    function moveFocus(delta) {
+      if (panel.focusCount === 0) return
+      panel.focusIndex = (panel.focusIndex + delta + panel.focusCount) % panel.focusCount
+    }
+    function activateFocused() {
+      if (panel.focusIndex < root.rows.length) root.pick(root.rows[panel.focusIndex].index)
+      else if (panel.focusIndex < panel.focusCount) {
+        root.setMode(root.modes[panel.focusIndex - root.rows.length].id)
+      }
+    }
+    Keys.onPressed: function(event) {
+      var key = Util.readingKey(event)
+      if (key === Qt.Key_Left || key === Qt.Key_Up) { panel.moveFocus(-1); event.accepted = true }
+      else if (key === Qt.Key_Right || key === Qt.Key_Down) { panel.moveFocus(1); event.accepted = true }
+      else if (key === Qt.Key_Enter || key === Qt.Key_Return || key === Qt.Key_Space) {
+        panel.activateFocused(); event.accepted = true
+      }
+    }
 
     Column {
       id: col
@@ -196,9 +225,11 @@ Panel {
             required property int index
             readonly property bool current: index === root.activeRow
             readonly property bool interactive: !root.locked || modelData.index < 0
+            readonly property bool keyFocus: panel.focusIndex === index
             width: Style.space(28); height: width; radius: width / 2
             color: modelData.color || "transparent"
-            border.width: current ? Math.max(1, Style.space(2)) : (modelData.color ? 0 : 1)
+            border.width: keyFocus ? Math.max(2, Style.space(2))
+              : current ? Math.max(1, Style.space(2)) : (modelData.color ? 0 : 1)
             border.color: root.fg
             opacity: interactive ? (current ? 1 : .85) : .35
             antialiasing: true
@@ -219,10 +250,12 @@ Panel {
           model: root.modes
           Rectangle {
             required property var modelData
+            required property int index
             readonly property bool current: root.mode === modelData.id
+            readonly property bool keyFocus: panel.focusIndex === root.rows.length + index
             width: (col.width - Style.space(12)) / 3; height: Style.space(28); radius: Style.cornerRadius
             color: current ? Qt.rgba(root.fg.r, root.fg.g, root.fg.b, .14) : "transparent"
-            border.width: current ? 1 : 0; border.color: root.fg
+            border.width: keyFocus ? 2 : current ? 1 : 0; border.color: root.fg
             opacity: root.locked ? .4 : 1
             T {
               anchors.centerIn: parent; text: modelData.name

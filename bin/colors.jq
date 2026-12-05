@@ -77,7 +77,7 @@ def tinted($h; $s; $l): [$h, $s, $l] | hex;
   + $base
   + {foreground: ($base.foreground | readable($bg; 7)), dark_foreground: ($base.dark_foreground | readable($bg; 3))}
   + $ansi
-# Первой строкой отдаём сырой primary для образца в панели: один jq на цвет
-# вместо двух. Остальные строки — тот же colors.toml, что и раньше.
-| ($m.colors.primary[$mode].color // empty) as $raw
-| $raw, (to_entries[] | "\(.key) = \"\(.value)\"")
+# Первой строкой отдаём тот же accent, который реально попадёт в colors.toml:
+# raw primary мог быть сильнее изменён readable() ради контраста, и образец
+# в панели тогда врал пользователю. Один jq на цвет, как и раньше.
+| .accent, (to_entries[] | "\(.key) = \"\(.value)\"")

@@ -13,6 +13,9 @@ off=$state/off
 modef=$state/mode
 managed=$state/managed.json
 cache=$state/sources.json
+# Сервис сверяет theme.name с этой заметкой, чтобы отличить свою перезапись
+# от настоящей смены темы пользователем. Пишется до reapply.
+appliedf=$state/applied-theme
 work=
 tmp=
 # Таймауты — настройки этого плагина: неймспейс и числовая проверка не дают
@@ -28,7 +31,7 @@ matugen_timeout=$(clamp_timeout "${OMARCHY_ACCENT_MATUGEN_TIMEOUT:-20}" 1 300 20
 theme_timeout=$(clamp_timeout "${OMARCHY_ACCENT_THEME_TIMEOUT:-180}" 1 600 180)
 # Меняйте при изменении формата кэша или генерации палитр: старые кэши
 # пересоберутся сами, без ручной чистки state.
-cache_schema=3
+cache_schema=4
 
 # Заполняются prepare_sources/ensure_cache и общие для sync и sources.
 mtime_ns=
@@ -52,6 +55,7 @@ idx_hint=
 m_present=0
 m_backup=
 m_hash=
+m_kind=
 managed_ready=0
 
 cleanup() {
@@ -165,29 +169,53 @@ managed_load() {
   m_present=0
   m_backup=
   m_hash=
+  m_kind=
   managed_ready=1
   [[ -f $managed ]] || return 0
   rec=$(jq -r --arg t "$theme" \
-    'if has($t) then "1", (.[$t].backup // ""), (.[$t].hash // "")
-     else "0", "", "" end' \
+    'if has($t) then
+       "1", (.[$t].backup // ""), (.[$t].hash // ""), (.[$t].backup_kind // "")
+     else "0", "", "", "" end' \
     "$managed") || return 1
-  mapfile -t -n 3 f <<<"$rec"
+  mapfile -t -n 4 f <<<"$rec"
   m_present=${f[0]:-0}
   m_backup=${f[1]:-}
   m_hash=${f[2]:-}
+  m_kind=${f[3]:-}
   return 0
 }
 set_managed() {
-  local backup=$1 hash=$2
+  local backup=$1 hash=$2 kind=$3
   if (( ! managed_ready )); then managed_load || return 1; fi
   # Указатель на исходный файл не перезаписываем: новые бэкапы — это лишь
   # страховки от ручных правок, а reset/uninstall должны вернуть состояние
   # до первой перекраски. $m_backup прочитан managed_load.
   [[ -n $m_backup ]] && backup=$m_backup
+  [[ -n $m_kind ]] && kind=$m_kind
   jq --arg t "$theme" --arg b "$backup" --arg h "$hash" --arg i "$image" \
-    '.[$t] = {backup:$b, hash:$h, image:$i}' \
+    --arg k "$kind" \
+    '.[$t] = {backup:$b, hash:$h, image:$i, backup_kind:$k}' \
     "$managed" >"$work/managed.json" || return 1
   mv -f "$work/managed.json" "$managed" || return 1
+}
+
+# Откуда взят бэкап: из стоковой темы или из пользовательского оверлея.
+# Раньше это угадывали по отличию только в accent — и теряли пользовательскую
+# палитру, если она отличалась от стока лишь акцентом. Теперь признак явный;
+# для старых записей без поля он выводится один раз эвристикой.
+backup_kind_for() {
+  local backup=$1 target=$2 stock
+  [[ -n $m_kind ]] && { printf '%s\n' "$m_kind"; return 0; }
+  stock=$(stock_theme_dir "$theme")
+  # Новые записи: бэкап побайтово равен стоку — значит это исходная тема.
+  if [[ -f $stock/colors.toml ]] && { [[ -z $backup ]] || cmp -s "$backup" "$stock/colors.toml"; }; then
+    printf 'stock\n'
+  # Старые записи без поля: генерат отличался от текущего только accent.
+  elif plugin_palette_backup "$backup" "$target"; then
+    printf 'stock\n'
+  else
+    printf 'user\n'
+  fi
 }
 drop_managed() {
   jq --arg t "$theme" 'del(.[$t])' "$managed" >"$work/managed.json" || return 1
@@ -199,6 +227,10 @@ file_hash() {
   out=$(sha256sum -- "$1") || return 1
   printf '%s\n' "${out%% *}"
 }
+
+# Всё, что приходит извне (в том числе preview из JSON matugen), должно
+# пройти одну и ту же проверку перед тем, как уйти в QML как цвет.
+valid_hex() { [[ $1 =~ ^#[0-9a-fA-F]{6}$ ]]; }
 
 # managed.json хранит абсолютные пути бэкапов. Если каталог state переносили
 # (например, при смене id плагина), файл остаётся в новом state/backups под тем
@@ -267,7 +299,10 @@ resolve_matugen_image() {
 
   local frames=$state/frames stamp key frame tmp seek=0 seconds
   local -a extract=()
-  if ! stamp=$(stat -Lc '%Y:%s:%d:%i' -- "$image" 2>/dev/null); then
+  # Наносекунды обязательны: секундного %Y недостаточно, если видео
+  # перезаписали «на месте» в ту же секунду — кадр остался бы от старого
+  # содержимого, хотя палитры уже пересчитались бы по новому mtime.
+  if ! stamp=$(stat -Lc '%y:%s:%d:%i' -- "$image" 2>/dev/null); then
     fail "could not inspect the video wallpaper"
     return 1
   fi
@@ -316,6 +351,7 @@ resolve_matugen_image() {
     rm -f -- "$tmp"
     return 1
   fi
+  tmp=  # mv забрал файл: cleanup() не должен трогать несуществующий путь
   chmod 600 -- "$frame" || true
   matugen_image=$frame
 }
@@ -420,6 +456,16 @@ build_palettes() {
       fail "could not build the palette"
       return 1
     fi
+    # colors.jq теперь отдаёт финальный accent, но на всякий случай не
+    # доверяем даже ему: внешний вывод мог быть подменён. Источники уже
+    # проверены source_colors(), поэтому это безопасный фолбэк.
+    if ! valid_hex "$preview"; then
+      preview=${src_colors[i]}
+    fi
+    if ! valid_hex "$preview"; then
+      fail "matugen returned an invalid preview color"
+      return 1
+    fi
     printf '%s\0' "$palette" >>"$work/palettes.bin"
     printf '%s\n' "$preview" >>"$work/previews.txt"
   done
@@ -494,7 +540,7 @@ sync_locked() {
     ensure_cache || return 1
   fi
 
-  local target idx palette backup prevhash newhash need_manage=0
+  local target idx palette backup prevhash newhash need_manage=0 kind
   managed_load || return 1
   newhash=$m_hash
   idx=$(active_index) || return 1
@@ -535,8 +581,20 @@ sync_locked() {
     need_manage=1
   fi
 
+  kind=$(backup_kind_for "$backup" "$target")
   if (( need_manage )); then
-    set_managed "$backup" "$newhash" || return 1
+    set_managed "$backup" "$newhash" "$kind" || return 1
+  fi
+
+  # Сервис отличает свою перезапись theme.name от настоящей смены темы.
+  # Заметка пишется ДО reapply: иначе в момент вызова omarchy theme set
+  # theme.name уже новый, а applied-theme ещё старый, и вотчер решил бы,
+  # что тему сменил пользователь, и запустил бы бесконечный sync.
+  printf '%s\n' "$theme" | state_write "$appliedf" || return 1
+  # Если пока мы собирали палитру тему сменили извне, не перезаписываем
+  # пользовательский выбор — следующий sync подхватит уже новую тему.
+  if [[ $(cat "$cur/theme.name" 2>/dev/null || true) != "$theme" ]]; then
+    return 0
   fi
 
   # Прошлое применение могло не дойти до current/theme: повторяем и после
@@ -624,18 +682,16 @@ pick() {
 reset() {
   lock_and_read || return 1
 
-  local managed_theme=0 backup= target=$themes/$theme/colors.toml prevhash safety source stock use_stock=0
+  local managed_theme=0 backup= target=$themes/$theme/colors.toml prevhash safety source stock use_stock=0 kind
   managed_load || return 1
   if [[ $m_present == 1 ]]; then
     managed_theme=1
     backup=$(resolve_backup "$m_backup")
     stock=$(stock_theme_dir "$theme")
-    if [[ -f $stock/colors.toml ]] &&
-       { [[ -z $backup ]] || plugin_palette_backup "$backup" "$target"; }; then
-      use_stock=1
-    fi
-    # Проверяем бэкап до любых изменений: иначе reset оставит тему в off,
-    # не сумев вернуть исходный файл. При стоковой теме файл уже проверен.
+    kind=$(backup_kind_for "$backup" "$target")
+    [[ $kind == stock ]] && use_stock=1
+    # Для стоковой темы файл проверен backup_kind_for; для пользовательской
+    # бэкап обязан существовать — partial restore хуже, чем отказ.
     if (( ! use_stock )) && [[ -n $backup && ! -f $backup ]]; then
       fail "backup for '$theme' is missing: $backup"
       return 1
@@ -668,8 +724,7 @@ reset() {
     rmdir --ignore-fail-on-non-empty "$themes/$theme" 2>/dev/null || true
     # Сначала применяем тему, и только при успехе фиксируем сброс: иначе off
     # заблокирует повторный sync, а current/theme останется с прежней палитрой.
-    # Стоковый `omarchy theme set` сам обновляет цвета экрана входа и boot
-    # splash из colors.toml — отдельной пересборки плагину делать не нужно.
+    printf '%s\n' "$theme" | state_write "$appliedf" || return 1
     if ! reapply; then
       fail "could not refresh the active theme"
       return 1

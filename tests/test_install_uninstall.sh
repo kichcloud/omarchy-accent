@@ -20,7 +20,7 @@ check 'hyprland.lua не тронут' eq "$(file "$HOME_DIR/.config/hypr/hyprla
 check 'нет cursor-темы' test ! -e "$HOME_DIR/.local/share/icons/Omarchy-Accent"
 check 'нет xsettings-состояния' test ! -e "$STATE/xsettings.pid"
 check 'нет Discord/Glass-ассетов' test ! -e "$ROOT/assets"
-check 'schema-version записан' eq "$(file "$STATE/schema-version")" 2
+check 'schema-version записан' eq "$(file "$STATE/schema-version")" 3
 check 'маркер plugin-id записан' \
   eq "$(file "$STATE/plugin-id")" 'io.github.kichcloud.omarchy-accent'
 
@@ -42,13 +42,12 @@ check 'install --ensure сохранил install-version' \
 cp "$ROOT/bin/uninstall" "$STATE/uninstall.sh"
 sha256sum "$STATE/uninstall.sh" | cut -d' ' -f1 >"$STATE/uninstall.sha256"
 
-# --- выгрузка сервиса: очистка только при реальном удалении плагина ---
-# Omarchy не поддерживает хуки удаления: `omarchy plugin remove` выключает
-# плагин (сервис уничтожается) и затем удаляет каталог. Очистку выполняет сам
-# сервис через uninstall --on-unload, гейтя её по исчезновению каталога.
+# --- выгрузка сервиса: гейт по ответу shell, а не только по каталогу ---
+# Omarchy не поддерживает хуки удаления. При `remove` каталог исчезает, при
+# `disable` остаётся, но shell отвечает и говорит enabled=false; при выходе из
+# сессии shell не отвечает. Все три случая должны вести себя по-разному.
 
-# Плагин установлен (каталог на месте) → тему не трогаем, даже если entry
-# убрали с бара: listPlugins в этом случае тоже сообщает enabled=false.
+# Плагин включён (shell отвечает enabled=true, каталог на месте) → не трогаем.
 "$STATE/uninstall.sh" --on-unload
 check 'unload при установленном плагине сохраняет тему' grep -q '^accent' "$THEMES/wallpaper-glass/colors.toml"
 check 'unload при установленном плагине сохраняет state' test -d "$STATE"
@@ -69,6 +68,17 @@ mkdir -p "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
 
 printf '%s\n' "$ORIGINAL_SHELL_JSON" >"$HOME_DIR/.config/omarchy/shell.json"
 "$BIN/install" >/dev/null 2>&1 || { echo "reinstall failed"; exit 1; }
+
+# `omarchy plugin disable`: каталог остаётся, но shell уже не считает виджет
+# включённым. Раньше палитра оставалась навсегда — теперь сбрасывается.
+printf '{"bar":{"layout":{"right":[]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
+out=$("$STATE/uninstall.sh" --on-unload 2>&1)
+check 'unload при disable возвращает тему' grep -q 'original theme palette' "$THEMES/wallpaper-glass/colors.toml"
+check 'unload при disable удаляет state' test ! -d "$STATE"
+check 'unload при disable молчит' eq "$out" ""
+printf '%s\n' "$ORIGINAL_SHELL_JSON" >"$HOME_DIR/.config/omarchy/shell.json"
+mkdir -p "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
+"$BIN/install" >/dev/null 2>&1 || { echo "reinstall after disable failed"; exit 1; }
 
 # Потерянный бэкап не должен приводить к удалению сгенерированного файла:
 # иначе uninstall молча уничтожит и оверлей, и единственную копию.
@@ -175,7 +185,8 @@ printf 'stock palette\naccent = "#7fbbb3"\n' >"$STOCK/colors.toml"
 dirty=$(mktemp "$STATE/backups/wallpaper-glass.dirty.XXXXXX.toml")
 grep -v '^[[:space:]]*accent[[:space:]]*=' "$THEMES/wallpaper-glass/colors.toml" >"$dirty"
 printf 'accent = "#00FF00"\n' >>"$dirty"
-jq --arg b "$dirty" '."wallpaper-glass".backup = $b' "$STATE/managed.json" >"$TMP/managed.dirty.json"
+jq --arg b "$dirty" '."wallpaper-glass".backup = $b | ."wallpaper-glass".backup_kind = "stock"' \
+  "$STATE/managed.json" >"$TMP/managed.dirty.json"
 mv "$TMP/managed.dirty.json" "$STATE/managed.json"
 
 printf '{"bar":{"layout":{"right":[]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
@@ -276,5 +287,25 @@ set -e
 check 'uninstall отвергает имя темы с пробелом' test "$rc" -ne 0
 check 'отказ по имени темы виден' grep -q 'invalid theme name' <<<"$out"
 printf '{}\n' >"$STATE/managed.json"
+
+# Пользовательский оверлей, отличающийся от стока только accent, должен
+# вернуться из бэкапа. Старая эвристика считала такой бэкап «мусором плагина»
+# и безвозвратно ставила стоковую палитру.
+"$BIN/install" >/dev/null 2>&1 || { echo "reinstall for backup_kind failed"; exit 1; }
+STOCK2=$TMP/share/omarchy/themes/wallpaper-glass
+mkdir -p "$STOCK2"
+printf 'stock palette\naccent = "#7fbbb3"\n' >"$STOCK2/colors.toml"
+userpal=$TMP/user-palette.toml
+printf 'user palette\naccent = "#123456"\n' >"$userpal"
+cp "$userpal" "$THEMES/wallpaper-glass/colors.toml"
+jq --arg b "$userpal" \
+  '."wallpaper-glass".backup = $b | ."wallpaper-glass".backup_kind = "user"' \
+  "$STATE/managed.json" >"$TMP/managed.kind.json"
+mv "$TMP/managed.kind.json" "$STATE/managed.json"
+printf '{"bar":{"layout":{"right":[]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
+rm -rf "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
+OMARCHY_PATH="$TMP/share/omarchy" "$STATE/uninstall.sh" --on-unload >/dev/null 2>&1
+check 'uninstall сохраняет пользовательскую палитру с другим accent' \
+  grep -q 'user palette' "$THEMES/wallpaper-glass/colors.toml"
 
 report

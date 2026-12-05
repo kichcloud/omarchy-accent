@@ -11,11 +11,10 @@ VERSION=$(jq -r '.version' "$ROOT/manifest.json")
 
 ensure_state
 
-# Маркер принадлежности с точным id плагина: перед rm -rf uninstall проверяет
-# содержимое, а не просто непустой install-version (тот мог остаться от чужого
-# плагина). Пишем до early-exit, чтобы обновление существующей установки тоже
-# получило маркер.
-printf '%s\n' "$PLUGIN_STATE_NAME" | state_write "$STATE_DIR/$PLUGIN_ID_MARKER"
+# Маркер принадлежности с точным id плагина пишется после проверки зависимостей,
+# чтобы state от неудачного install (нет зависимостей) не выглядел как наша
+# установка. Пишем до early-exit, чтобы `install --ensure` восстанавливал
+# маркер и на уже обновлённой установке.
 
 # Миграции применяются по номеру в имени файла и запоминаются в
 # schema-version. Так новая миграция выполнится даже без смены версии плагина.
@@ -40,6 +39,8 @@ if ! require_deps bash jq matugen flock sha256sum timeout; then
   echo "install: missing dependencies (bash, jq, matugen, flock, sha256sum, timeout)" >&2
   exit 1
 fi
+
+printf '%s\n' "$PLUGIN_STATE_NAME" | state_write "$STATE_DIR/$PLUGIN_ID_MARKER"
 
 # Второй параллельный install просто выходит: первому всё равно принадлежит
 # запись version и uninstall.sh.

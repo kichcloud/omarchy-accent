@@ -4,7 +4,9 @@ import Quickshell.Io
 
 // Omarchy не шлёт событие смены обоев, поэтому сервис следит за каталогом
 // current: theme set заменяет в нём theme.name и ссылку background.
-// FileView не запускает процесс каждые две секунды, как прежний polling.
+// FileView ловит правки файлов; подмену симлинка ln -nsf приходится проверять
+// дешёвым stat раз в две секунды — это не старый polling matugen, процесса
+// пересчёта палитры он не запускает.
 Item {
   id: root
 
@@ -102,19 +104,37 @@ Item {
   // Omarchy не шлёт отдельного события смены обоев. FileView следит за
   // theme.name и за background (правки файла «на месте»). Замену самой
   // симлинка через ln -nsf Quickshell не видит — её ловит опрос отпечатка
-  // ниже. preload: false важен — иначе FileView читает содержимое ссылки,
-  // то есть весь файл обоев (до десятков мегабайт) в память shell. Нам нужен
-  // только сигнал: сам палитровый скрипт заново читает тему и обои.
+  // ниже. preload: false на background важен — иначе FileView читает содержимое
+  // ссылки, то есть весь файл обоев (до десятков мегабайт), в память shell.
+  // theme.name и applied-theme — крошечные текстовые файлы, их читаем.
+  //
+  // Раньше событие theme.name просто выбрасывалось, пока шёл sync: чтобы не
+  // зациклиться на своём reapply. Из-за этого смена темы во время синхронизации
+  // терялась (особенно с OMARCHY_THEME_SKIP_BACKGROUND=1, когда background не
+  // меняется). Теперь CLI пишет applied-theme ДО reapply, и мы сравниваем:
+  // совпало — это наш вызов, не совпало — настоящая смена, ставим в очередь.
   FileView {
-    path: root.currentDir + "/theme.name"
-    preload: false
+    id: appliedView
+    path: root.stateDir + "/applied-theme"
+    preload: true
     watchChanges: true
     printErrors: false
-    // reapply вызывает omarchy theme set, который безусловно переписывает
-    // theme.name. Это следствие нашего же sync, а не смена темы: не плодим
-    // повторный цикл. Настоящая смена темы меняет ещё и background — он
-    // отслеживается ниже и поставит sync в очередь, если тот уже идёт.
-    onFileChanged: if (root.installed && !syncProc.running) root.sync()
+  }
+  function appliedTheme() { return String(appliedView.text() || "").trim() }
+
+  FileView {
+    id: themeNameView
+    path: root.currentDir + "/theme.name"
+    preload: true
+    watchChanges: true
+    printErrors: false
+    onFileChanged: {
+      if (!root.installed) return
+      var actual = String(themeNameView.text() || "").trim()
+      if (actual === "" || actual === root.appliedTheme()) return
+      if (syncProc.running) root.pending = true
+      else root.sync()
+    }
   }
 
   FileView {

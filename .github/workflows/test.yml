@@ -11,9 +11,19 @@ jobs:
       - uses: actions/checkout@v4
       - name: Dependencies
         run: sudo apt-get update && sudo apt-get install -y jq python3
+      - name: Syntax checks
+        run: |
+          bash -n bin/install bin/uninstall bin/common.sh bin/wallpaper-colors \
+            bin/migrations/*.sh tests/*.sh
+          jq -e . manifest.json i18n/en.json i18n/ru.json >/dev/null
       - name: Isolated shell tests
         run: |
           bash tests/test_shell_behavior.sh
           bash tests/test_install_uninstall.sh
           bash tests/test_video_frames.sh
           bash tests/test_hardening.sh
+      - name: Plugin manifest and QML smoke test
+        if: runner.environment == 'self-hosted'
+        run: |
+          omarchy plugin validate .
+          omarchy agent look plugin . --out /tmp/omarchy-accent.png

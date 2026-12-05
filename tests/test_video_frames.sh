@@ -138,4 +138,33 @@ check 'одинаковая ошибка не дублируется' eq "$(wc -
 write_thumb_stub
 rm -f "$STUBS/ffmpeg"
 
+# --- перезапись видео в ту же секунду: кадр не должен остаться старым ---
+ln -nsf "$VIDEO" "$CUR/background"
+rm -f "$STATE/sources.json" "$STATE/frames"/*.png
+printf 'AAAAAAAAAA\n' >"$VIDEO"
+touch -d '@1577836800.111111111' "$VIDEO"
+cat >"$STUBS/ffmpegthumbnailer" <<'SH'
+#!/bin/sh
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -i) video=$2; shift 2 ;;
+    -o) out=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf 'FRAME:%s\n' "$(head -c1 "$video")" >"$out"
+SH
+chmod +x "$STUBS/ffmpegthumbnailer"
+$BIN/wallpaper-colors sources >/dev/null
+printf 'BBBBBBBBBB\n' >"$VIDEO"
+touch -d '@1577836800.222222222' "$VIDEO"   # тот же %Y, другой %y
+: >"$TMP/matugen.log"
+$BIN/wallpaper-colors sources >/dev/null
+used=$(grep -o "image $STATE/frames/[^ ]*png" "$TMP/matugen.log" | head -1 | cut -d' ' -f2)
+check 'перезапись видео в ту же секунду меняет кадр' \
+  bash -c 'test -n "$1" && grep -q "FRAME:B" "$1"' _ "$used"
+
+write_thumb_stub
+rm -f "$STUBS/ffmpeg"
+
 report

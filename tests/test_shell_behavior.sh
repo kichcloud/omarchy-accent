@@ -32,7 +32,7 @@ check 'pid-файл старого демона удалён' test ! -e "$STATE/
 check 'собранная тема курсора удалена' test ! -e "$HOME_DIR/.local/share/icons/Omarchy-Accent-deadbeef"
 check 'icons/default возвращён прежней теме' eq "$(readlink "$HOME_DIR/.local/share/icons/default")" Bibata-Accent
 check 'маркер 2.x удалён' eq "$(head -n 1 "$THEMES/legacy-v2/colors.toml")" 'accent = "#000000"'
-check 'schema-version записан' eq "$(file "$STATE/schema-version")" 2
+check 'schema-version записан' eq "$(file "$STATE/schema-version")" 3
 
 # --- парсеры hex не зависят от регистра ---
 check 'mode.jq: верхний регистр' eq "$(printf '#FFFFFF\n' | jq -rRs -f "$BIN/mode.jq")" light
@@ -51,10 +51,13 @@ check 'colors.jq: регистр не важен' eq \
 
 sources=$($BIN/wallpaper-colors sources)
 check 'sources: валидный JSON с двумя цветами' jq -e '(.colors | length) == 2 and .theme == "wallpaper-glass"' <<<"$sources" >/dev/null
-check 'sources: preview берётся из primary' \
-  jq -e --argjson c '["#112233","#445566"]' '.colors == $c' <<<"$sources" >/dev/null
+# Образец обязан показывать тот accent, что реально попадёт в colors.toml,
+# а не сырой primary до выравнивания контраста.
+check 'sources: preview = финальному accent' \
+  jq -e --argjson c '["#3a74ad","#586f85"]' '.colors == $c' <<<"$sources" >/dev/null
 check 'sources кэшируется' test -f "$STATE/sources.json"
 check 'версия установки записана' eq "$(file "$STATE/install-version")" "$(jq -r .version "$ROOT/manifest.json")"
+check 'applied-theme записан до reapply' eq "$(file "$STATE/applied-theme")" wallpaper-glass
 
 # --- CLI не трогает диск без необходимости ---
 check 'sources не создаёт off' test ! -e "$STATE/off"
@@ -300,7 +303,7 @@ check 'Service.qml вызывает очистку при выгрузке' grep
 check 'Service.qml повторяет sync после сбоя' grep -q 'scheduleRetry' "$ROOT/Service.qml"
 check 'Service.qml ограничивает число повторов' grep -q 'retries >= 3' "$ROOT/Service.qml"
 check 'Service.qml не зацикливается на своём reapply' \
-  grep -q 'root.installed && !syncProc.running' "$ROOT/Service.qml"
+  grep -q 'actual === root.appliedTheme()' "$ROOT/Service.qml"
 check 'Service.qml ловит подмену симлинка обоев' grep -q 'bgStampProc' "$ROOT/Service.qml"
 check 'BarWidget.qml следит за sources.json' \
   grep -q 'stateDir + "/sources.json"' "$ROOT/BarWidget.qml"

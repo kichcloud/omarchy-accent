@@ -190,14 +190,30 @@ fi
 # выгружая сервис, и лишь затем удаляет/перемещает каталог. Поэтому очистку
 # делает сервис при выгрузке.
 #
-# Нельзя гейтить по `listPlugins.enabled`: для bar-widget это просто «есть ли
-# entry в баре». Удаление виджета с бара и `omarchy plugin disable` дают тот же
-# результат, что и remove, — и привели бы к потере палитры и бэкапов у всё ещё
-# установленного плагина. Надёжный признак удаления — исчезновение исходного
-# каталога. `remove` вызывает выгрузку до mv, поэтому ждём его ограниченное
-# время; при завершении сессии каталог остаётся на месте и тема не трогается.
-plugin_source_gone() {
-  local src=$HOME/.config/omarchy/plugins/$PLUGIN_ID i
+# Раньше очистка гейтилась только по исчезновению каталога, из-за чего
+# `omarchy plugin disable` (и удаление виджета с бара) навсегда оставляли
+# перекрашенную тему. Теперь спрашиваем сам shell: он отвечает — значит сессия
+# жива; если при этом плагин больше не значится enabled, это disable/remove,
+# и палитру надо вернуть. Если shell не отвечает — это выход из сессии, тему
+# трогать нельзя. `listPlugins.enabled` для bar-widget означает «есть в баре»,
+# и это ровно то, что нам нужно: выгруженный виджет уже не управляет темой.
+plugin_disabled() {
+  local src=$HOME/.config/omarchy/plugins/$PLUGIN_ID i out enabled
+
+  # Быстрый путь: `remove` уже успел удалить или переименовать каталог.
+  [[ ! -e $src && ! -L $src ]] && return 0
+
+  if command -v omarchy-shell >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
+    out=$(timeout 5 omarchy-shell shell listPlugins 2>/dev/null || true)
+    if [[ -n $out ]]; then
+      enabled=$(printf '%s\n' "$out" | jq -r --arg id "$PLUGIN_ID" \
+        '[.[] | select(.id == $id) | .enabled] | any' 2>/dev/null || true)
+      [[ $enabled == false ]] && return 0
+    fi
+  fi
+
+  # Shell молчит (выход из сессии) или ещё не успел применить disable:
+  # ждём исчезновения каталога, как и раньше. При выходе каталог останется.
   for (( i = 0; i < 20; i++ )); do
     [[ ! -e $src && ! -L $src ]] && return 0
     sleep 0.1
@@ -205,7 +221,7 @@ plugin_source_gone() {
   return 1
 }
 
-if (( on_unload )) && ! plugin_source_gone; then
+if (( on_unload )) && ! plugin_disabled; then
   exit 0
 fi
 
@@ -227,7 +243,7 @@ changed=0
 failed=0
 
 restore_theme() {
-  local theme=$1 backup=$2 target tmp source stock use_stock=0
+  local theme=$1 backup=$2 kind=${3:-} target tmp source stock use_stock=0
   backup=$(resolve_backup "$backup")
   # Единый guard с wallpaper-colors: только безопасные символы, без `.`/`..`.
   # Иначе ключ managed.json с пробелом, переводом строки или ведущим `-`
@@ -239,8 +255,12 @@ restore_theme() {
 
   stock=$(stock_theme_dir "$theme")
   target=$THEMES/$theme/colors.toml
-  if [[ -f $stock/colors.toml ]] &&
-     { [[ -z $backup ]] || plugin_palette_backup "$backup" "$target"; }; then
+  # Явный признак из managed.json важнее эвристики: пользовательская палитра,
+  # отличающаяся от стока только accent, больше не теряется.
+  if [[ $kind == stock ]]; then
+    use_stock=1
+  elif [[ -z $kind ]] && [[ -f $stock/colors.toml ]] &&
+       { [[ -z $backup ]] || plugin_palette_backup "$backup" "$target"; }; then
     use_stock=1
   fi
 
@@ -291,7 +311,8 @@ if [[ -f $STATE/managed.json ]]; then
   expected=$(jq 'length' "$STATE/managed.json" 2>/dev/null) || expected=
   if [[ -z $expected ]] ||
      ! jq -j 'to_entries[] |
-       (.key, "\u0000", (.value.backup // ""), "\u0000")' \
+       (.key, "\u0000", (.value.backup // ""), "\u0000",
+        (.value.backup_kind // ""), "\u0000")' \
        "$STATE/managed.json" >"$dump" 2>/dev/null; then
     echo "uninstall: could not parse managed.json; state kept in $STATE" >&2
     record_error "uninstall: could not parse managed.json"
@@ -301,10 +322,11 @@ if [[ -f $STATE/managed.json ]]; then
   # Таб — пробельный символ IFS, поэтому пустой backup в записи сдвигал поля.
   # Разделяем NUL, которого в JSON-значениях нет.
   while IFS= read -r -d '' theme &&
-        IFS= read -r -d '' backup; do
+        IFS= read -r -d '' backup &&
+        IFS= read -r -d '' kind; do
     [[ -n $theme ]] || continue
     (( processed++ ))
-    if restore_theme "$theme" "$backup"; then
+    if restore_theme "$theme" "$backup" "$kind"; then
       changed=1
     else
       failed=1
