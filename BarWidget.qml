@@ -16,7 +16,10 @@ Panel {
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   readonly property string bin: PathUtil.localPath(Qt.resolvedUrl("bin/wallpaper-colors"))
-  readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
+  // barForeground учитывает прозрачность/console-fade и ColorAnimation бара —
+  // как у штатных WidgetButton и Panel. Сырой foreground здесь дёргался бы
+  // несинхронно с остальными элементами бара.
+  readonly property color fg: root.bar ? root.bar.barForeground : Commons.Color.foreground
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
   // Как и в Service.qml, путь строится только из HOME: env-переопределение
   // не читается, чтобы вотчеры не следили за непроверенным каталогом.
@@ -29,6 +32,9 @@ Panel {
   property bool locked: false
   property bool loading: false
   property bool applying: false
+  // Как и в Service.qml: гейтим чтение по своему флагу, а не по
+  // Process.running, который watchdog с SIGTERM может не сбросить.
+  property bool sourcesBusy: false
   // Изменение state, пришедшее во время уже идущего чтения, не должно
   // теряться: после завершения текущего sources делаем ещё один проход.
   property bool sourcesDirty: false
@@ -42,7 +48,20 @@ Panel {
   // стирать сообщение о неудачном pick/mode (раньше стирало через 300 мс).
   property string sourceError: ""
   property string applyError: ""
-  readonly property string error: root.applyError !== "" ? root.applyError : root.sourceError
+  // Фиксированные сообщения храним как ключи, а не как готовый перевод:
+  // иначе при смене языка открытая ошибка останется на предыдущем языке.
+  // Биндинги ниже пересчитаются, а сырой stderr CLI остаётся как есть.
+  readonly property string errColors: strings.t("error.colors")
+  readonly property string errApply: strings.t("error.apply")
+  readonly property string errMode: strings.t("error.mode")
+  function trError(s) {
+    if (s === "error.colors") return root.errColors
+    if (s === "error.apply") return root.errApply
+    if (s === "error.mode") return root.errMode
+    return s
+  }
+  readonly property string error: root.trError(
+    root.applyError !== "" ? root.applyError : root.sourceError)
   // Ошибка из state/last-error: её пишет sync, а не чтение панели. Отдельное
   // свойство, чтобы stderr Processes и persistent error не перетирали друг друга.
   property string stateError: ""
@@ -79,13 +98,16 @@ Panel {
   function refresh() {
     // Вотчеры state могут сработать, пока идёт чтение: помечаем повтор,
     // иначе изменение (новые цвета, ошибка, выбор) останется непрочитанным.
-    if (sourcesProc.running) { root.sourcesDirty = true; return }
+    if (root.sourcesBusy) { root.sourcesDirty = true; return }
+    root.sourcesBusy = true
     root.loading = !root.colors.length
     sourcesProc.parseOk = false
     sourcesProc.started = false
     sourcesProc.finalized = false
     sourcesProc.running = true
     sourcesWatchdog.restart()
+    sourcesDoneWatchdog.interval = root.cliBudget * 1000
+    sourcesDoneWatchdog.restart()
   }
 
   // Quickshell не шлёт сигналов при неудачном запуске Process: running
@@ -94,9 +116,11 @@ Panel {
   function finishSources(code) {
     if (sourcesProc.finalized) return
     sourcesProc.finalized = true
+    root.sourcesBusy = false
     sourcesWatchdog.stop()
+    sourcesDoneWatchdog.stop()
     root.loading = false
-    if (code !== 0 && root.sourceError === "") root.sourceError = strings.t("error.colors")
+    if (code !== 0 && root.sourceError === "") root.sourceError = "error.colors"
     if (root.sourcesDirty) {
       root.sourcesDirty = false
       sourcesAgainTimer.restart()
@@ -154,9 +178,14 @@ Panel {
     root.activeProc = proc
     root.applying = true; root.applyError = ""
     // Финализация ждёт оба события: stderr может прийти после onExited.
+    // finalized НЕ сбрасываем здесь: задержанный stderr/exited от предыдущей
+    // операции должен быть проигнорирован. Новый onStarted сбросит флаги,
+    // когда станет точно известно, что события приходят от новой команды.
     proc.started = false
-    proc.exited = false; proc.stderrDone = false; proc.exitCode = 0; proc.finalized = false
-    proc.command = [root.bin].concat(args); proc.running = true
+    proc.exited = false; proc.stderrDone = false; proc.exitCode = 0
+    proc.command = ["timeout", "--kill-after=2s", String(root.cliBudget - 5),
+      root.bin].concat(args)
+    proc.running = true
     applyStartWatchdog.restart()
     applyDoneWatchdog.interval = root.cliBudget * 1000
     applyDoneWatchdog.restart()
@@ -179,7 +208,10 @@ Panel {
   }
   // running сбрасывается уже в onExited, а финализация ещё ждёт stderr.
   // Блокируем по applyCount, иначе второе действие перетёрло бы ошибку первого.
-  function busy() { return root.applyCount > 0 || pickProc.running || setModeProc.running }
+  // Не гейтим по Process.running: TERM-игнорирующий процесс остаётся
+  // running=true и заблокировал бы панель навсегда. applyCount снимается
+  // finish() в том числе watchdog'ом.
+  function busy() { return root.applyCount > 0 }
   function pick(i) {
     if (root.busy()) return
     if (root.locked && i >= 0) return
@@ -198,7 +230,10 @@ Panel {
     property bool parseOk: false
     property bool started: false
     property bool finalized: false
-    command: [root.bin, "sources"]
+    // Гарантированный SIGKILL: watchdog в QML шлёт лишь SIGTERM, а CLI
+    // мог бы зависнуть в неубиваемом poll/ flock.
+    command: ["timeout", "--kill-after=2s", String(root.cliBudget - 5),
+      root.bin, "sources"]
     stdout: StdioCollector {
       waitForEnd: true
       onStreamFinished: {
@@ -230,7 +265,7 @@ Panel {
           }
         } catch (e) {
           root.colors = []
-          root.sourceError = strings.t("error.colors")
+          root.sourceError = "error.colors"
         }
       }
     }
@@ -259,6 +294,22 @@ Panel {
       root.finishSources(1)
     }
   }
+  // Короткий sourcesWatchdog ловит только «не стартовало». Если onStarted
+  // пришёл, а onExited/streamFinished — нет, он уже ничего не видит, и панель
+  // навсегда остаётся в «Reading wallpaper…». Длинный watchdog завершения
+  // снимает блокировку по тому же бюджету, что и у apply/сервиса. Интервал
+  // задаётся в refresh() из cliBudget, чтобы не расходиться с таймаутами CLI.
+  Timer {
+    id: sourcesDoneWatchdog
+    repeat: false
+    onTriggered: {
+      if (sourcesProc.started === false || sourcesProc.finalized) return
+      // Как и в остальных watchdog'ах: сброс running убивает зависший
+      // процесс и снимает блокировку busy(), иначе ретраи не пройдут.
+      sourcesProc.running = false
+      root.finishSources(1)
+    }
+  }
   Process {
     id: pickProc
     property bool started: false
@@ -269,7 +320,7 @@ Panel {
     function finalize() {
       if (pickProc.finalized || !pickProc.exited || !pickProc.stderrDone) return
       pickProc.finalized = true
-      root.finish(pickProc.exitCode, strings.t("error.apply"), false)
+      root.finish(pickProc.exitCode, "error.apply", false)
     }
     stderr: StdioCollector {
       waitForEnd: true
@@ -285,12 +336,17 @@ Panel {
       }
     }
     onExited: function(code) {
+      // Задержанный exited от предыдущей операции игнорируется.
+      if (pickProc.finalized) return
       pickProc.exitCode = code
       pickProc.exited = true
       pickProc.finalize()
     }
     onStarted: function() {
+      // Команда реально стартовала: отсюда все события относятся к ней.
       pickProc.started = true
+      pickProc.exited = false; pickProc.stderrDone = false
+      pickProc.exitCode = 0; pickProc.finalized = false
       applyStartWatchdog.stop()
     }
   }
@@ -304,7 +360,7 @@ Panel {
     function finalize() {
       if (setModeProc.finalized || !setModeProc.exited || !setModeProc.stderrDone) return
       setModeProc.finalized = true
-      root.finish(setModeProc.exitCode, strings.t("error.mode"))
+      root.finish(setModeProc.exitCode, "error.mode")
     }
     stderr: StdioCollector {
       waitForEnd: true
@@ -318,12 +374,17 @@ Panel {
       }
     }
     onExited: function(code) {
+      // См. pickProc: stale-событие предыдущей операции не должно
+      // финализировать текущую.
+      if (setModeProc.finalized) return
       setModeProc.exitCode = code
       setModeProc.exited = true
       setModeProc.finalize()
     }
     onStarted: function() {
       setModeProc.started = true
+      setModeProc.exited = false; setModeProc.stderrDone = false
+      setModeProc.exitCode = 0; setModeProc.finalized = false
       applyStartWatchdog.stop()
     }
   }
@@ -337,10 +398,11 @@ Panel {
     repeat: false
     onTriggered: {
       var p = root.activeProc
-      if (p === null || p.started || p.finalized) return
-      // running обязательно сбросить: busy() считает его, иначе панель
-      // осталась бы заблокированной после неудачного запуска.
+      // finalized=true здесь означает «ждём старт новой команды», а не
+      // «операция уже закрыта»: сбрасываем его перед финализацией.
+      if (p === null || p.started) return
       p.running = false
+      p.finalized = false
       p.exitCode = 1
       p.exited = true
       p.stderrDone = true
@@ -411,6 +473,13 @@ Panel {
         if (oldRows > 0 && panel.focusIndex >= oldRows) {
           var modeIdx = panel.focusIndex - oldRows
           panel.focusIndex = Math.min(count - 1, newRows + modeIdx)
+        } else if (newRows > 0 && panel.focusIndex >= newRows) {
+          // Фокус был на образце, которого больше нет: старый индекс теперь
+          // указывал бы на кнопку режима. Оставляем последний доступный образец.
+          panel.focusIndex = newRows - 1
+        } else if (newRows === 0) {
+          // Образцы исчезли — фокус на первом доступном режиме.
+          panel.focusIndex = 0
         }
         if (panel.focusIndex >= count) panel.focusIndex = count - 1
         if (panel.focusIndex < 0) panel.focusIndex = 0
@@ -423,13 +492,28 @@ Panel {
     property int rowsWatch: root.rows.length
     onRowsWatchChanged: panel.syncFocusRange()
 
+    function interactiveAt(i) {
+      if (i < 0 || i >= panel.focusCount) return false
+      if (i < root.rows.length) return !root.locked || root.rows[i].index < 0
+      return !root.locked
+    }
     function moveFocus(delta) {
       if (panel.focusCount === 0) return
-      // JS-остаток от отрицательного числа отрицателен — нормализуем.
-      panel.focusIndex = ((panel.focusIndex + delta) % panel.focusCount + panel.focusCount) % panel.focusCount
+      var step = delta > 0 ? 1 : -1
+      var n = Math.abs(delta)
+      // Пропускаем неинтерактивные элементы: при locked стрелки иначе
+      // останавливались бы на недоступных кнопках режимов.
+      for (var k = 0; k < n; k++) {
+        var next = panel.focusIndex
+        for (var guard = 0; guard < panel.focusCount; guard++) {
+          next = ((next + step) % panel.focusCount + panel.focusCount) % panel.focusCount
+          if (panel.interactiveAt(next)) break
+        }
+        panel.focusIndex = next
+      }
     }
     function activateFocused() {
-      if (panel.focusIndex < 0 || panel.focusIndex >= panel.focusCount) return
+      if (!panel.interactiveAt(panel.focusIndex)) return
       if (panel.focusIndex < root.rows.length) root.pick(root.rows[panel.focusIndex].index)
       else root.setMode(root.modes[panel.focusIndex - root.rows.length].id)
     }
@@ -528,6 +612,17 @@ Panel {
           }
         }
       }
+    }
+  }
+
+  // При locked неинтерактивны режимы и цветные образцы — доступен только
+  // первый ряд («По умолчанию»). Connections нельзя положить внутрь
+  // KeyboardPanel (его contentItem принимает только QQuickItem), поэтому
+  // следим за root.locked здесь, на уровне Panel.
+  Connections {
+    target: root
+    function onLockedChanged() {
+      if (root.locked && !panel.interactiveAt(panel.focusIndex)) panel.focusIndex = 0
     }
   }
 }

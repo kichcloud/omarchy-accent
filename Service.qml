@@ -25,6 +25,13 @@ Item {
   property bool installed: false
   property bool pending: false
   property int retries: 0
+  // Логика ретраев/синхронизации опирается на эти флаги, а не на
+  // Process.running. Watchdog с `running = false` шлёт только SIGTERM:
+  // процесс, игнорирующий TERM, остаётся running=true навсегда, и без флагов
+  // ретраи и sync встали бы. Внешний timeout --kill-after гарантирует KILL,
+  // флаги же снимают блокировку сразу после финализации.
+  property bool installing: false
+  property bool syncing: false
 
   // Watchdog должен быть длиннее ЛЮБОЙ легитимной работы CLI. Иначе он убивает
   // ещё работающий install/sync и выбрасывает результат: при стандартных
@@ -71,9 +78,11 @@ Item {
   }
 
   // Quickshell не шлёт сигнал об ошибке запуска Process: при отсутствии
-  // бинарника не приходят ни onExited, ни streamFinished. Без watchdog'ов
-  // running осталось бы true, и ретраи/синхронизация встали бы навсегда.
+  // бинарника `running` сбрасывается само, но ни onExited, ни
+  // streamFinished не приходят. Watchdog нужен, чтобы всё же финализировать
+  // операцию; сами ретраи гейтятся флагами installing/syncing, а не running.
   function runInstall() {
+    root.installing = true
     installProc.finalized = false
     installWatchdog.interval = 2000
     installWatchdog.restart()
@@ -82,6 +91,7 @@ Item {
   function finishInstall(code) {
     if (installProc.finalized) return
     installProc.finalized = true
+    root.installing = false
     installWatchdog.stop()
     if (code !== 0) {
       console.warn("Omarchy Accent install failed with", code)
@@ -98,6 +108,7 @@ Item {
   }
 
   function runSync() {
+    root.syncing = true
     syncProc.finalized = false
     syncWatchdog.interval = 2000
     syncWatchdog.restart()
@@ -106,6 +117,7 @@ Item {
   function finishSync(code) {
     if (syncProc.finalized) return
     syncProc.finalized = true
+    root.syncing = false
     syncWatchdog.stop()
     if (code !== 0) {
       // pending сохраняем: это реальная смена темы/обоев, пришедшая во время
@@ -126,16 +138,17 @@ Item {
     repeat: false
     onTriggered: {
       if (!root.installed) {
-        // Assigning running=true to an already running Process is a no-op and
-        // would silently consume the retry. Keep it pending and try again.
-        if (installProc.running) {
+        // Не гейтим по installProc.running: TERM-игнорирующий процесс остался
+        // бы running=true и съел бы все ретраи. Флаг installing снимается в
+        // finishInstall, в том числе watchdog'ом.
+        if (root.installing) {
           root.pending = true
           retryTimer.restart()
           return
         }
         root.runInstall()
       }
-      else if (syncProc.running) root.pending = true
+      else if (root.syncing) root.pending = true
       else root.sync()
     }
   }
@@ -156,7 +169,7 @@ Item {
   }
 
   function sync() {
-    if (syncProc.running) { root.pending = true; return }
+    if (root.syncing) { root.pending = true; return }
     root.runSync()
   }
 
@@ -166,7 +179,12 @@ Item {
     id: installProc
     property bool finalized: false
     running: false
-    command: ["bash", root.installBin, "--ensure"]
+    // Внешний timeout --kill-after гарантирует реальный SIGKILL даже если
+    // CLI завис в неубиваемом poll/ flock: QML watchdog шлёт лишь SIGTERM.
+    // Длину берём чуть меньше бюджета watchdog'а, чтобы timeout сработал
+    // первым и успел сделать TERM -> KILL до финализации из QML.
+    command: ["timeout", "--kill-after=2s", String(root.cliBudget - 5),
+      "bash", root.installBin, "--ensure"]
     stderr: StdioCollector {
       waitForEnd: true
       onStreamFinished: if (String(text || "").trim()) console.warn("Omarchy Accent install:", String(text).trim())
@@ -193,7 +211,8 @@ Item {
   Process {
     id: syncProc
     property bool finalized: false
-    command: [root.bin, "sync"]
+    command: ["timeout", "--kill-after=2s", String(root.cliBudget - 5),
+      root.bin, "sync"]
     stderr: StdioCollector {
       waitForEnd: true
       onStreamFinished: if (String(text || "").trim()) console.warn("Omarchy Accent sync:", String(text).trim())
@@ -264,7 +283,7 @@ Item {
       // исчерпанные ретраи, и плагин останется мёртвым до перезапуска shell.
       root.noteActivity()
       if (!root.installed) return
-      if (syncProc.running) root.pending = true
+      if (root.syncing) root.pending = true
       else root.sync()
     }
   }

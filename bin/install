@@ -21,7 +21,9 @@ ensure_state
 run_migrations() {
   local schema file number
   schema=$(state_get schema-version)
-  [[ $schema =~ ^[0-9]+$ ]] || schema=0
+  # Ограничиваем разрядность: 19+ цифр переполняют bash-арифметику и могут
+  # как заставить повторить все миграции, так и silently пропустить новую.
+  [[ $schema =~ ^[0-9]{1,6}$ ]] || schema=0
   # Нормализуем ведущие нули: "08" в bash-арифметике — не восьмеричное число,
   # а ошибка, из-за которой молча пропускались бы все миграции.
   schema=$((10#$schema))
@@ -29,7 +31,7 @@ run_migrations() {
     [[ -f $file ]] || continue
     number=${file##*/}
     number=${number%%-*}
-    [[ $number =~ ^[0-9]+$ ]] || continue
+    [[ $number =~ ^[0-9]{1,6}$ ]] || continue
     (( 10#$number > schema )) || continue
     bash "$file"
     schema=$((10#$number))
@@ -68,10 +70,19 @@ run_migrations
 # только старые (>7 дней) файлы и только если managed.json читается:
 # при любом сомнении state остаётся нетронутым.
 prune_backups() {
-  local backups=$STATE_DIR/backups refs file name
+  local backups=$STATE_DIR/backups refs file name count
   [[ -d $backups && ! -L $backups && -f $STATE_DIR/managed.json ]] || return 0
+  # managed.json — внешние данные. Бросать старые бэкапы можно только когда
+  # структура действительно object: `[]` или `123` дают пустой refs с rc=0,
+  # и все живые бэкапы были бы удалены, а uninstall затем отказался бы чинить
+  # тему. При любом сомнении state остаётся нетронутым.
+  jq -e 'type == "object"' "$STATE_DIR/managed.json" >/dev/null 2>&1 || return 0
   refs=$(jq -r 'to_entries[]? | .value.backup? // empty | sub("^.*/"; "")' \
     "$STATE_DIR/managed.json" 2>/dev/null) || return 0
+  count=$(jq 'length' "$STATE_DIR/managed.json" 2>/dev/null) || return 0
+  # Записи есть, а ссылок нет — структура не та, что ожидал код. Не чистим.
+  [[ $count =~ ^[0-9]+$ ]] || return 0
+  if (( count > 0 )) && [[ -z $refs ]]; then return 0; fi
   while IFS= read -r -d '' file; do
     name=${file##*/}
     if printf '%s\n' "$refs" | grep -qxF -- "$name"; then

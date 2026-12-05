@@ -53,7 +53,19 @@ THEMES_DIR=$HOME/.config/omarchy/themes
 
 ensure_state() { mkdir -p "$STATE_DIR" && chmod 700 "$STATE_DIR"; }
 
-state_get() { cat "$STATE_DIR/$1" 2>/dev/null || true; }
+# Чтение маркеров версии/схемы. Отсутствующий файл — нормальная ситуация
+# (первый install), читаем как пустоту. Симлинк, каталог или FIFO — нет:
+# записи идут только через state_write с запретом симлинков, а чтение
+# по симлинку нарушало бы ту же модель доверия.
+state_get() {
+  local f=$STATE_DIR/$1
+  [[ -e $f || -L $f ]] || return 0
+  [[ -f $f && ! -L $f ]] || {
+    echo "common: refusing unreadable state file: $f" >&2
+    return 1
+  }
+  cat "$f" 2>/dev/null || true
+}
 
 # State-файлы никогда не открываем на запись через симлинк: `>` и `>>`
 # разыменовывают цель и могут урезать чужой файл. Все записи идут через
@@ -78,11 +90,13 @@ state_write() {
     rm -f -- "$tmp"
     return 1
   fi
+  # chmod применяем к temp ДО mv: после mv путь успели бы подменить symlink'ом,
+  # и chmod 600 изменил бы режим чужого файла. rename сохраняет режим temp.
+  chmod 600 -- "$tmp" 2>/dev/null || true
   if ! mv -f -- "$tmp" "$path"; then
     rm -f -- "$tmp"
     return 1
   fi
-  chmod 600 -- "$path" 2>/dev/null || true
 }
 
 # Готовит lock-файл как обычный файл. Вызывающий открывает его через `<>`
@@ -117,7 +131,7 @@ is_video_path() {
 # абсолютный путь без `..` и обычный файл: cp по симлинку/FIFO/устройству мог
 # увести чтение за пределы оверлея или заблокироваться.
 safe_backup_file() {
-  local p=$1 base=$STATE_DIR
+  local p=$1 base=$STATE_DIR rel component path
   [[ $p == /* ]] || return 1
   [[ /$p/ == */../* ]] && return 1
   # Путь из managed.json — внешние данные. Читать разрешаем только обычные
@@ -125,7 +139,18 @@ safe_backup_file() {
   # произвольного файла пользователя и скопировала бы его в colors.toml.
   [[ -n $base ]] || return 1
   [[ $p == "$base/backups/"* ]] || return 1
-  [[ ! -L ${p%/*} ]] || return 1
+  # Проверяем ВСЕ компоненты пути от base до файла, а не только родителя:
+  # симлинк на сам каталог backups с вложенным файлом проходил старую проверку.
+  # state_dir уже проверен на симлинки в common.sh/uninstall, начинаем с него.
+  rel=${p#"$base"/}
+  path=$base
+  while [[ -n $rel ]]; do
+    component=${rel%%/*}
+    [[ -n $component ]] || return 1
+    path=$path/$component
+    [[ ! -L $path ]] || return 1
+    if [[ $rel == */* ]]; then rel=${rel#*/}; else rel=; fi
+  done
   [[ -f $p && ! -L $p ]]
 }
 
@@ -174,15 +199,21 @@ theme_lock_dir() {
 # Уведомление об отсутствующей зависимости показываем один раз на установку.
 check_dep() {
   local cmd=$1 marker
+  marker=$STATE_DIR/missing-$cmd
   if command -v "$cmd" >/dev/null; then
     # Зависимость установлена позже: снимаем маркер, чтобы последующий сбой
     # снова показал уведомление, а не игнорировался бы навсегда.
-    rm -f -- "$STATE_DIR/missing-$cmd" 2>/dev/null || true
+    rm -rf -- "$marker" 2>/dev/null || true
     return 0
   fi
   ensure_state
-  marker=$STATE_DIR/missing-$cmd
-  [[ -e $marker ]] && return 1
+  # Каталог или симлинк вместо маркера: `-e` на каталоге вечно подавляет
+  # уведомление, битой symlink — вечно его повторяет, а ensure_state_file
+  # отказывается создавать файл. Убираем нетипичную запись и работаем дальше.
+  if [[ -L $marker ]] || { [[ -e $marker ]] && [[ ! -f $marker ]]; }; then
+    rm -rf -- "$marker" 2>/dev/null || true
+  fi
+  [[ -e $marker || -L $marker ]] && return 1
   # Маркер ставим только после УСПЕШНОЙ отправки: если уведомление упало,
   # следующий запуск повторит попылку, а не сочтёт её сделанной. Если
   # уведомлять нечем, маркер всё равно ставим — повторять нечего.

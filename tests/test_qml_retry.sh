@@ -17,7 +17,8 @@ if ! command -v quickshell >/dev/null 2>&1; then
 fi
 
 run_case() {
-  local event=$1 case_dir=$TMP/retry-$1
+  local event=$1 case_dir=$TMP/retry-$1 late=0
+  [[ $event == late ]] && late=1
   mkdir -p "$case_dir/bin" "$case_dir/home/.local/state/omarchy/current"
   cp "$ROOT/Service.qml" "$case_dir/Service.qml"
   cp "$ROOT/PathUtil.js" "$case_dir/"
@@ -37,20 +38,27 @@ run_case() {
   check "$event: таймеры ускорены в копии" grep -q 'interval: 60' "$case_dir/Service.qml"
 
   local cur=$case_dir/home/.local/state/omarchy/current
+  # Без applied-theme themeCheckTimer примет стартовую тему за смену
+  # пользователем и сбросит backoff — ретрай №7 запустится сам, и тест
+  # «восстановления после исчерпания» станет ложноположительным.
+  local st=$case_dir/home/.local/state/omarchy/io.github.kichcloud.omarchy-accent
+  mkdir -p "$st"
+  printf 'wallpaper-glass\n' >"$st/applied-theme"
   printf 'wallpaper-glass\n' >"$cur/theme.name"
   printf 'bg one\n' >"$cur/bg1.jpg"
   printf 'bg two, different size\n' >"$cur/bg2.jpg"
   ln -s "$cur/bg1.jpg" "$cur/background"
 
-  # Семь стартовых вызовов проваливаются (6 ретраев исчерпаны). На 7-м меняем
-  # тему или обои — это и есть сигнал восстановления. wallpaper-colors пишет в
-  # отдельный лог, чтобы не путать sync с install.
+  # Семь стартовых вызовов проваливаются (6 ретраев исчерпаны). В обычных
+  # кейсах сигнал приходит на 7-м — во время install. В кейсе `late` событие
+  # приходит уже после того, как все ретраи исчерпаны и процессов нет: это
+  # и есть настоящий recovery, который старый тест не проверял.
   cat >"$case_dir/bin/install" <<SH
 #!/bin/bash
 n=\$(cat "$case_dir/count" 2>/dev/null || echo 0)
 n=\$((n + 1)); echo "\$n" >"$case_dir/count"
 echo "INSTALL \$n" >>"$case_dir/log"
-if (( n == 7 )); then
+if (( n == 7 )) && (( $late == 0 )); then
   if [[ $event == theme ]]; then
     printf 'other-theme\n' >"$cur/theme.name"
   else
@@ -67,15 +75,28 @@ exit 0
 SH
   chmod +x "$case_dir/bin/install" "$case_dir/bin/wallpaper-colors"
 
+  local injector=
+  if (( late )); then
+    # Все 6 ретраев с ускоренными интервалами укладываются примерно в 1 с.
+    # Инъекция на 3-ю секунду гарантированно приходит при остановленном таймере
+    # и без процессов в полёте — тогда срабатывает noteActivity().
+    ( sleep 3; printf 'other-theme\n' >"$cur/theme.name" ) &
+    injector=$!
+  fi
+
   HOME="$case_dir/home" QT_QPA_PLATFORM=offscreen timeout 10 \
     quickshell -p "$case_dir/Service.qml" --no-color >"$case_dir/out" 2>&1 || true
+  [[ -n $injector ]] && kill "$injector" 2>/dev/null || true
+  wait "$injector" 2>/dev/null || true
 
-  check "$event: install вызван снова после сигнала" \
-    grep -q '^INSTALL 8$' "$case_dir/log"
+  local what='install вызван снова после сигнала'
+  (( late )) && what='install вызван после исчерпания всех ретраев'
+  check "$event: $what" grep -q '^INSTALL 8$' "$case_dir/log"
   check "$event: нет ошибок QML" \
     bash -c '! grep -qE "TypeError|Failed to load|ERROR: @shell" "$1"' _ "$case_dir/out"
 }
 
 run_case theme
 run_case wallpaper
+run_case late
 report

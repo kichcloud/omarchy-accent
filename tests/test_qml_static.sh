@@ -64,6 +64,20 @@ check 'BarWidget: watchdog завершения apply считается из CL
   ' _ "$ROOT/BarWidget.qml"
 check 'BarWidget: есть watchdog чтения источников' \
   grep -q 'sourcesWatchdog' "$ROOT/BarWidget.qml"
+# Короткий watchdog видит только «не стартовало»: Process может стартовать и
+# не прислать exited/streamFinished. Без длинного watchdog'а панель висла бы
+# в «Reading wallpaper…», а sourcesBusy остался true навсегда.
+check 'BarWidget: watchdog завершения источников считается из CLI-таймаутов' \
+  bash -c '
+    grep -q "sourcesDoneWatchdog.interval = root.cliBudget \* 1000" "$1" &&
+    grep -q "sourcesDoneWatchdog.stop()" "$1" &&
+    grep -q "id: sourcesDoneWatchdog" "$1"
+  ' _ "$ROOT/BarWidget.qml"
+check 'BarWidget: watchdog завершения источников снимает running' \
+  bash -c '
+    s=$(sed -n "/id: sourcesDoneWatchdog/,/^  }/p" "$1")
+    grep -q "sourcesProc.running = false" <<<"$s"
+  ' _ "$ROOT/BarWidget.qml"
 check 'BarWidget:Process отмечают успешный запуск' \
   bash -c 'test "$(grep -c "onStarted:" "$1")" -ge 2' _ "$ROOT/BarWidget.qml"
 # Общий хелпер путей используется обеими точками входа.
@@ -181,5 +195,54 @@ check 'Service: pending сбрасывается после успешного i
     s=$(sed -n "/function finishInstall/,/^  }/p" "$1")
     grep -q "root.pending = false" <<<"$s"
   ' _ "$ROOT/Service.qml"
+
+# watchdog в QML шлёт лишь SIGTERM: процесс с trap "" TERM остаётся running=true
+# и вечно держит панель/ретраи. Команды обёрнуты в timeout --kill-after, а
+# гейтинг идёт по своим флагам, а не по Process.running.
+check 'обе точки входа: команды обёрнуты в timeout --kill-after' \
+  bash -c '
+    for f in "$1/Service.qml" "$1/BarWidget.qml"; do
+      test "$(grep -c "kill-after=2s" "$f")" -ge 2 || exit 1
+    done
+  ' _ "$ROOT"
+check 'Service: ретраи и sync гейтятся installing/syncing, не running' \
+  bash -c '
+    grep -q "if (root.installing)" "$1" &&
+    grep -q "else if (root.syncing)" "$1" &&
+    grep -q "if (root.syncing) { root.pending = true" "$1"
+  ' _ "$ROOT/Service.qml"
+check 'BarWidget: busy() гейтится applyCount, не running' \
+  bash -c '
+    grep -q "function busy() { return root.applyCount > 0 }" "$1" &&
+    ! grep -q "function busy().*running" "$1"
+  ' _ "$ROOT/BarWidget.qml"
+# Задержанный stderr/exited от предыдущей операции не должен финализировать
+# новую: run() НЕ сбрасывает finalized, это делает только onStarted.
+check 'BarWidget: run() не сбрасывает finalized (защита от stale-событий)' \
+  bash -c '
+    s=$(sed -n "/function run(proc, args)/,/^  }/p" "$1")
+    ! grep -q "finalized = false" <<<"$s"
+  ' _ "$ROOT/BarWidget.qml"
+check 'BarWidget: onStarted сбрасывает finalized' \
+  bash -c 'test "$(grep -c "finalized = false" "$1")" -ge 2' _ "$ROOT/BarWidget.qml"
+# Фиксированные сообщения хранятся ключами и переводятся в биндинге: иначе
+# открытая ошибка остаётся на старом языке после смены локали.
+check 'BarWidget: ошибки локализуются через trError' \
+  bash -c '
+    grep -q "function trError(s)" "$1" &&
+    grep -q "readonly property string error: root.trError" "$1" &&
+    grep -q "root.sourceError = \"error.colors\"" "$1" &&
+    grep -q "root.finish(pickProc.exitCode, \"error.apply\"" "$1" &&
+    grep -q "root.finish(setModeProc.exitCode, \"error.mode\"" "$1"
+  ' _ "$ROOT/BarWidget.qml"
+# Фокус не должен останавливаться на неактивных элементах и съезжать с
+# исчезнувшего образца на кнопку режима.
+check 'BarWidget: фокус пропускает неинтерактивные элементы' \
+  bash -c '
+    grep -q "function interactiveAt(i)" "$1" &&
+    grep -q "if (panel.interactiveAt(next)) break" "$1" &&
+    grep -q "panel.focusIndex = newRows - 1" "$1" &&
+    grep -q "function onLockedChanged()" "$1"
+  ' _ "$ROOT/BarWidget.qml"
 
 report

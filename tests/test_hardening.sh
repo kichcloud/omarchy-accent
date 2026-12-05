@@ -219,6 +219,30 @@ check 'ведущий ноль в schema-version не ломает миграц�
 check 'миграция 004 сработала при schema=03' \
   test ! -e "$THEMES/wallpaper-glass/unlock.png"
 
+# --- чтение state по симлинку: запись запрещена, чтение обязано симметрично ---
+# setmode без аргумента печатал режим прямо из $STATE/mode по симлинку,
+# обходя state_write-запрет. Возвращаем «auto», а не внешнее значение.
+printf 'light\n' >"$TMP/mode-victim"
+rm -f "$STATE/mode"; ln -s "$TMP/mode-victim" "$STATE/mode"
+check 'mode не читает симлинк' eq "$("$BIN/wallpaper-colors" mode 2>/dev/null)" auto
+rm -f "$STATE/mode"; printf 'dark\n' >"$STATE/mode"
+# install-version / schema-version аналогально: state_get отвергает симлинк,
+# а не читает подложенное значение маркера версии.
+printf '%s\n' "$(jq -r .version "$ROOT/manifest.json")" >"$TMP/version-victim"
+rm -f "$STATE/install-version"; ln -s "$TMP/version-victim" "$STATE/install-version"
+set +e
+"$BIN/install" --ensure >/dev/null 2>&1; rc=$?
+set -e
+check 'install --ensure не доверяет симлинку install-version' test "$rc" -ne 0
+check 'install не разыменовал симлинк install-version' test -L "$STATE/install-version"
+rm -f "$STATE/install-version"; printf '%s\n' "$(jq -r .version "$ROOT/manifest.json")" >"$STATE/install-version"
+rm -f "$STATE/schema-version"; ln -s "$TMP/version-victim" "$STATE/schema-version"
+set +e
+"$BIN/install" >/dev/null 2>&1; rc=$?
+set -e
+check 'install не доверяет симлинку schema-version' test "$rc" -ne 0
+rm -f "$STATE/schema-version"; printf '4\n' >"$STATE/schema-version"
+
 # --- потеря managed при совпадающей палитре не создаёт сироты и оверлей ---
 "$BIN/install" >/dev/null 2>&1 || exit 1
 $BIN/wallpaper-colors sync >/dev/null
@@ -322,6 +346,51 @@ check 'sync отвергает симлинк backups' test "$rc" -ne 0
 check 'причина симлинка видна' grep -q 'unsafe backups directory' <<<"$out"
 check 'symlink не использован для записи' test -z "$(find "$TMP/fake-backups" -mindepth 1 -print -quit)"
 rm -f "$STATE/backups"; mkdir -p "$STATE/backups"
+
+# --- uninstall: симлинк backups + вложенный путь не даёт подменить палитру ---
+# safe_backup_file проверял только родителя файла: симлинк на сам backups
+# проходил, если backup лежал во вложенном каталоге. Воспроизводим атаку из
+# ревью: uninstall копировал произвольный файл в colors.toml активной темы.
+"$BIN/install" >/dev/null 2>&1 || exit 1
+EVIL_BACKUPS=$TMP/evil-backups
+mkdir -p "$EVIL_BACKUPS/nested"
+printf 'EVIL-PALETTE\naccent = "#ffff00"\n' >"$EVIL_BACKUPS/nested/evil.toml"
+printf 'SAFE-PALETTE\naccent = "#112233"\n' >"$THEMES/wallpaper-glass/colors.toml"
+rm -rf "$STATE/backups"; ln -s "$EVIL_BACKUPS" "$STATE/backups"
+jq --arg b "$STATE/backups/nested/evil.toml" \
+  '."wallpaper-glass" = {backup:$b,hash:"",image:"",backup_kind:"user"}' \
+  "$STATE/managed.json" >"$TMP/m.backup-attack.json"
+mv "$TMP/m.backup-attack.json" "$STATE/managed.json"
+printf '{"bar":{"layout":{"right":[]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
+rm -rf "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
+set +e
+out=$("$STATE/uninstall.sh" 2>&1); rc=$?
+set -e
+check 'uninstall отвергает симлинк backups' test "$rc" -ne 0
+check 'uninstall не копирует палитру вне state' \
+  bash -c '! grep -q EVIL-PALETTE "$1"' _ "$THEMES/wallpaper-glass/colors.toml"
+check 'uninstall сохраняет текущую палитру' \
+  grep -q 'SAFE-PALETTE' "$THEMES/wallpaper-glass/colors.toml"
+check 'причина отказа видна' grep -q 'unsafe backups' <<<"$out"
+# Возвращаем рабочее состояние для следующих тестов.
+rm -f "$STATE/backups"; mkdir -p "$STATE/backups"
+printf '%s\n' "$ORIGINAL_SHELL_JSON" >"$HOME_DIR/.config/omarchy/shell.json"
+mkdir -p "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
+printf '{}\n' >"$STATE/managed.json"
+
+# --- uninstall: симлинк install-version не является маркером принадлежности ---
+"$BIN/install" >/dev/null 2>&1 || exit 1
+printf '5.7.4\n' >"$TMP/marker-victim"
+rm -f "$STATE/install-version"; ln -s "$TMP/marker-victim" "$STATE/install-version"
+printf 'MARKER-PALETTE\naccent = "#112233"\n' >"$THEMES/wallpaper-glass/colors.toml"
+set +e
+out=$("$STATE/uninstall.sh" 2>&1); rc=$?
+set -e
+check 'uninstall отвергает симлинк install-version' test "$rc" -ne 0
+check 'uninstall с симлинком маркера сохраняет палитру' \
+  grep -q 'MARKER-PALETTE' "$THEMES/wallpaper-glass/colors.toml"
+rm -f "$STATE/install-version"
+printf '%s\n' "$(jq -r .version "$ROOT/manifest.json")" >"$STATE/install-version"
 
 # --- backup_kind: первая запись не должна применять старую эвристику ---
 STOCK=$TMP/share/omarchy/themes/wallpaper-glass
@@ -575,5 +644,90 @@ check 'reset с пустым бэкапом и исчезнувшим стоко
 check 'reset сохраняет перекрашенный оверлей при отсутствии источника' \
   grep -q 'STUCK-PALETTE' "$THEMES/wallpaper-glass/colors.toml"
 check 'reset объясняет отказ' grep -q 'no backup to restore' <<<"$out"
+
+check 'uninstall: rm -rf state защищён повторной проверкой пути' \
+  bash -c '
+    s=$(sed -n "/^# Компонент state-пути/,/^rm -rf/p" "$1")
+    grep -q "state_dir_is_ours" <<<"$s"
+  ' _ "$BIN/uninstall"
+
+# --- state_write: chmod применяется к temp ДО mv ---
+# После mv путь можно подменить symlink'ом (репро: stub mv создаёт ссылку),
+# и chmod 600 изменил бы режим чужого файла. Проверяем обе копии примитива —
+# побайтовое равенство уже проверено выше.
+victim=$TMP/mode-victim.txt
+printf 'VICTIM\n' >"$victim"
+chmod 644 "$victim"
+cat >"$STUBS/mv" <<SH
+#!/bin/bash
+/usr/bin/mv "\$@"
+last=\${!#}
+[[ \$last == *state-mode.txt ]] || exit 0
+/usr/bin/rm -f -- "\$last"
+/bin/ln -s "$victim" "\$last"
+SH
+chmod +x "$STUBS/mv"
+printf 'data\n' | PATH="$STUBS:$PATH" bash -c '
+  source "$1"; state_write "$2"
+' _ "$ROOT/bin/common.sh" "$STATE/state-mode.txt"
+check 'state_write не меняет режим чужого файла после подмены' \
+  eq "$(stat -c %a "$victim")" 644
+check 'state_write оставил symlink без записи в цель' \
+  test -L "$STATE/state-mode.txt"
+rm -f "$STUBS/mv"
+
+# --- install: не-object managed.json не должен чистить живые бэкапы ---
+# `to_entries[]?` на [] отдаёт пустоту с rc=0: refs пуст, и все старые бэкапы
+# удалялись, после чего uninstall отказывался восстанавливать тему.
+"$BIN/install" >/dev/null 2>&1 || exit 1
+printf '[]\n' >"$STATE/managed.json"
+old_backup=$STATE/backups/old-palette.toml
+printf 'ORIGINAL-PALETTE\n' >"$old_backup"
+touch -d '10 days ago' "$old_backup"
+"$BIN/install" --ensure >/dev/null 2>&1 || true
+check 'install не чистит бэкапы при не-object managed.json' test -f "$old_backup"
+check 'install сохранил managed.json при не-object' \
+  eq "$(cat "$STATE/managed.json")" '[]'
+# Дальше тестам нужен валидный state: sync намеренно отказывается работать с
+# не-object managed.json (jq has() на массиве падает) — это safety-fail, а не
+# баг. Возвращаем пустой объект перед продолжением.
+printf '{}\n' >"$STATE/managed.json"
+
+# --- uninstall: enabled=false + недоступный shell.json не снимает палитру ---
+"$BIN/install" >/dev/null 2>&1 || exit 1
+printf 'KEEP-PALETTE\n' >"$THEMES/wallpaper-glass/colors.toml"
+cp "$THEMES/wallpaper-glass/colors.toml" "$STATE/backups/keep.toml"
+jq -n --arg b "$STATE/backups/keep.toml" \
+  '{"wallpaper-glass":{backup:$b,hash:"",image:"",backup_kind:"user"}}' >"$STATE/managed.json"
+cat >"$STUBS/omarchy-shell" <<'SH'
+#!/bin/sh
+printf '[{"id":"io.github.kichcloud.omarchy-accent","enabled":false}]\n'
+SH
+chmod +x "$STUBS/omarchy-shell"
+rm -f "$HOME_DIR/.config/omarchy/shell.json"
+set +e
+"$STATE/uninstall.sh" --on-unload >/dev/null 2>&1
+rc=$?
+set -e
+check 'uninstall при недоступном shell.json не меняет палитру' \
+  grep -q 'KEEP-PALETTE' "$THEMES/wallpaper-glass/colors.toml"
+check 'uninstall при недоступном shell.json сохраняет state' \
+  bash -c 'test "$1" -eq 0 && test -d "$2"' _ "$rc" "$STATE"
+printf '%s\n' "$ORIGINAL_SHELL_JSON" >"$HOME_DIR/.config/omarchy/shell.json"
+write_omarchy_shell_stub
+
+# --- кэш с пустой палитрой invalidation'ится, а не ломает sync ---
+"$BIN/install" >/dev/null 2>&1 || exit 1
+rm -f "$STATE/sources.json"
+"$BIN/wallpaper-colors" sources >/dev/null 2>&1 || exit 1
+jq '.palettes[0] = ""' "$STATE/sources.json" >"$TMP/empty-palette.json"
+mv "$TMP/empty-palette.json" "$STATE/sources.json"
+set +e
+"$BIN/wallpaper-colors" sync >/dev/null 2>&1
+rc=$?
+set -e
+check 'sync с пустой палитрой в кэше не падает' test "$rc" -eq 0
+check 'пустая палитра пересобрана' \
+  jq -e '.palettes[0] | length > 0' "$STATE/sources.json" >/dev/null
 
 report

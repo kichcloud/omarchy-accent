@@ -322,7 +322,9 @@ applied() {
 
 mode_for() {
   local srcfile=$1 forced
-  if [[ -f $modef ]]; then
+  # Запись идёт через state_write с запретом симлинков; чтение по симлинку
+  # вывело бы внешнее значение режима мимо этой модели доверия.
+  if [[ -f $modef && ! -L $modef ]]; then
     read -r forced <"$modef" || true
     case $forced in dark|light) printf '%s\n' "$forced"; return;; esac
   fi
@@ -460,6 +462,9 @@ cache_read() {
   [[ $mode_v == auto || $mode_v == dark || $mode_v == light ]] || return 1
   if ! jq -ne --argjson pal "$pal_v" --argjson cols "$cols_v" '
       ($pal | type == "array") and ($pal | length > 0)
+      # all([]) == true: пустая палитра прошла бы проверку ниже и дала бы
+      # ложный "matugen palette generation failed" вместо пересборки кэша.
+      and ($pal | all(length > 0))
       and ($pal | all(
         type == "string" and
         (split("\n") | map(select(length > 0)) | all(
@@ -684,9 +689,13 @@ sync_locked() {
       backup=$(mktemp "$state/backups/$theme.XXXXXX.toml")
       cp -f -- "$target" "$backup" || { fail "could not back up $target"; return 1; }
     fi
+    # Между проверкой в начале и записью каталог мог подменить symlink'ом.
+    # Перепроверяем непосредственно перед созданием temp и перед rename.
+    [[ -L $themes/$theme ]] && { fail "unsafe theme directory: $themes/$theme"; return 1; }
     tmp=$(mktemp "$themes/$theme/.colors.XXXXXX")
     printf '%s\n' "$palette" >"$tmp"
-    mv -f "$tmp" "$target"; tmp=
+    [[ -L $themes/$theme ]] && { fail "unsafe theme directory: $themes/$theme"; rm -f -- "$tmp"; return 1; }
+    mv -f -- "$tmp" "$target"; tmp=
     newhash=$(file_hash "$target")
     need_manage=1
   fi
@@ -874,8 +883,17 @@ reset() {
     if [[ -n $source ]]; then
       [[ -L $themes/$theme ]] && { fail "unsafe theme directory: $themes/$theme"; return 1; }
       mkdir -p "$themes/$theme"
+      # См. sync_locked: окно между проверкой и записью должно быть минимальным.
+      [[ -L $themes/$theme ]] && { fail "unsafe theme directory: $themes/$theme"; return 1; }
       tmp=$(mktemp "$themes/$theme/.colors.XXXXXX")
-      if ! cp -f -- "$source" "$tmp" || ! mv -f "$tmp" "$target"; then
+      if ! cp -f -- "$source" "$tmp"; then
+        rm -f -- "$tmp"
+        fail "could not restore $target"
+        return 1
+      fi
+      [[ -L $themes/$theme ]] && { fail "unsafe theme directory: $themes/$theme"; rm -f -- "$tmp"; return 1; }
+      if ! mv -f -- "$tmp" "$target"; then
+        rm -f -- "$tmp"
         fail "could not restore $target"
         return 1
       fi
@@ -918,7 +936,7 @@ reset() {
 
 setmode() {
   case ${1:-} in
-    "") [[ -f $modef ]] && cat "$modef" || echo auto ;;
+    "") [[ -f $modef && ! -L $modef ]] && cat "$modef" || echo auto ;;
     auto) rm -f "$modef"; sync ;;
     dark|light)
       # Единый путь записи state: state_write отвергает симлинк вместо цели.

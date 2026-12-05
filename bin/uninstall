@@ -71,11 +71,13 @@ state_write() {
     rm -f -- "$tmp"
     return 1
   fi
+  # chmod применяем к temp ДО mv: после mv путь успели бы подменить symlink'ом,
+  # и chmod 600 изменил бы режим чужого файла. rename сохраняет режим temp.
+  chmod 600 -- "$tmp" 2>/dev/null || true
   if ! mv -f -- "$tmp" "$path"; then
     rm -f -- "$tmp"
     return 1
   fi
-  chmod 600 -- "$path" 2>/dev/null || true
 }
 
 # Ведущий '-' запрещён: иначе `omarchy theme set "$theme"` примет имя за опцию.
@@ -101,7 +103,7 @@ safe_root() {
 
 # Копия safe_backup_file из common.sh: uninstall самодостаточен.
 safe_backup_file() {
-  local p=$1 base=$STATE_DIR
+  local p=$1 base=$STATE_DIR rel component path
   [[ $p == /* ]] || return 1
   [[ /$p/ == */../* ]] && return 1
   # Путь из managed.json — внешние данные. Читать разрешаем только обычные
@@ -109,7 +111,18 @@ safe_backup_file() {
   # произвольного файла пользователя и скопировала бы его в colors.toml.
   [[ -n $base ]] || return 1
   [[ $p == "$base/backups/"* ]] || return 1
-  [[ ! -L ${p%/*} ]] || return 1
+  # Проверяем ВСЕ компоненты пути от base до файла, а не только родителя:
+  # симлинк на сам каталог backups с вложенным файлом проходил старую проверку.
+  # state_dir уже проверен на симлинки в common.sh/uninstall, начинаем с него.
+  rel=${p#"$base"/}
+  path=$base
+  while [[ -n $rel ]]; do
+    component=${rel%%/*}
+    [[ -n $component ]] || return 1
+    path=$path/$component
+    [[ ! -L $path ]] || return 1
+    if [[ $rel == */* ]]; then rel=${rel#*/}; else rel=; fi
+  done
   [[ -f $p && ! -L $p ]]
 }
 
@@ -276,12 +289,17 @@ plugin_disabled() {
         # это наличие в баре. Сервис может оставаться включённым через
         # config.plugins[]; в таком случае тему и state трогать нельзя.
         cfg=$HOME/.config/omarchy/shell.json
-        if [[ -f $cfg ]]; then
+        # Отсутствие/нечитаемость shell.json — НЕ доказательство disable.
+        # Иначе при перезаписи конфига во время выгрузки мы сняли бы палитру
+        # у живого сервиса. В таком случае падаем в консервативное ожидание
+        # исчезновения каталога ниже.
+        if [[ -f $cfg && -r $cfg ]]; then
           still=$(jq -r --arg id "$PLUGIN_ID" \
             '[.plugins[]? | select(.id == $id)] | length > 0' "$cfg" 2>/dev/null || true)
-          [[ $still == true ]] && return 1
+          if [[ $still == true ]]; then return 1; fi
+          # Конфиг прочитан, записи нет — это уверенный disable.
+          if [[ $still == false ]]; then return 0; fi
         fi
-        return 0
       fi
     fi
   fi
@@ -315,7 +333,7 @@ fi
 # Маркер принадлежности проверяем до любых изменений темы/файлов: чужой state
 # (или state без маркера) не должен даже перекрашивать активную тему. Раньше
 # проверка стояла после restore_theme, и при чужом маркере палитра уже менялась.
-if [[ -d $STATE && ! -s $STATE/install-version ]]; then
+if [[ -d $STATE && ( ! -f $STATE/install-version || -L $STATE/install-version || ! -s $STATE/install-version ) ]]; then
   echo "uninstall: state marker is missing; refusing to delete $STATE" >&2
   record_error "uninstall: state marker missing; state kept"
   exit 1
@@ -423,9 +441,24 @@ restore_theme() {
   fi
   if [[ -n $source ]]; then
     mkdir -p "$THEMES/$theme" || return 1
+    # Межпроцессное окно между guard выше и записью: перепроверяем перед
+    # созданием temp и перед rename, как и wallpaper-colors.
+    [[ -L $THEMES/$theme ]] && {
+      echo "uninstall: unsafe theme directory: $THEMES/$theme" >&2
+      return 1
+    }
     tmp=$(mktemp "$THEMES/$theme/.colors.XXXXXX") || return 1
-    if ! cp -f -- "$source" "$tmp" || ! mv -f "$tmp" "$target"; then
-      rm -f "$tmp"
+    if ! cp -f -- "$source" "$tmp"; then
+      rm -f -- "$tmp"
+      return 1
+    fi
+    [[ -L $THEMES/$theme ]] && {
+      echo "uninstall: unsafe theme directory: $THEMES/$theme" >&2
+      rm -f -- "$tmp"
+      return 1
+    }
+    if ! mv -f -- "$tmp" "$target"; then
+      rm -f -- "$tmp"
       return 1
     fi
     theme_restored=1
@@ -436,6 +469,17 @@ restore_theme() {
   rmdir --ignore-fail-on-non-empty "$THEMES/$theme" 2>/dev/null || true
   return 0
 }
+
+# Тот же guard, что и в wallpaper-colors:81-82. Каталог бэкапов не должен быть
+# симлинком или не-каталогом: cp прочитал бы файл вне state и записал его в
+# colors.toml активной темы, а safe_backup_file проверял только родителя файла.
+if [[ -e $STATE/backups || -L $STATE/backups ]]; then
+  [[ -d $STATE/backups && ! -L $STATE/backups ]] || {
+    echo "uninstall: unsafe backups directory: $STATE/backups" >&2
+    record_error "uninstall: unsafe backups directory"
+    exit 1
+  }
+fi
 
 if [[ -f $STATE/managed.json ]]; then
   if ! command -v jq >/dev/null 2>&1; then
@@ -509,6 +553,13 @@ if (( failed )); then
   exit 1
 fi
 
+# Компонент state-пути могли подменить symlink'ом после проверки на старте:
+# повторяем guard прямо перед удалением, иначе rm -rf ушёл бы в чужой каталог.
+if ! state_dir_is_ours; then
+  echo "uninstall: state directory changed during cleanup; refusing to remove $STATE" >&2
+  record_error "uninstall: state directory changed during cleanup"
+  exit 1
+fi
 rm -rf "$STATE"
 if (( ! on_unload )); then
   printf 'Omarchy Accent uninstalled. Now run: omarchy plugin remove %s\n' "$PLUGIN_ID"
