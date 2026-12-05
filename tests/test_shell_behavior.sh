@@ -49,6 +49,20 @@ check 'colors.jq: регистр не важен' eq \
   "$(palette_json '#AABBCC' | palette_only)" \
   "$(palette_json '#aabbcc' | palette_only)"
 
+# Значение из палитры matugen обязано быть hex: без проверки строка с переводом
+# строки попала бы в colors.toml как новый TOML-ключ.
+bad_palette_json() {
+  local evil
+  evil=$(printf '#aabbcc\ninjected = "yes"')
+  jq -nc --arg c "$evil" '{
+    colors: {source_color: {dark: {color: "#112233"}}, primary: {dark: {color: "#112233"}}},
+    palettes: {primary: {"40": {color: $c}, "90": {color: "#aabbcc"}}}
+  }'
+}
+check 'colors.jq: не-hex в палитре отклоняется' \
+  bash -c '! jq -r --arg mode dark -f "$1/colors.jq" <<<"$2" >/dev/null 2>&1' \
+  _ "$BIN" "$(bad_palette_json)"
+
 sources=$($BIN/wallpaper-colors sources)
 check 'sources: валидный JSON с двумя цветами' jq -e '(.colors | length) == 2 and .theme == "wallpaper-glass"' <<<"$sources" >/dev/null
 # Образец обязан показывать тот accent, что реально попадёт в colors.toml,
@@ -113,6 +127,9 @@ check 'pick снимает off' test ! -s "$STATE/off"
 check 'colors.toml создан' test -f "$THEMES/wallpaper-glass/colors.toml"
 check 'managed.json знает тему' jq -e '."wallpaper-glass" != null' "$STATE/managed.json" >/dev/null
 check 'бэкап создан' test -n "$(find "$STATE/backups" -type f -print -quit)"
+check 'managed.json 600' eq "$(stat -c %a "$STATE/managed.json")" 600
+check 'picks.json 600' eq "$(stat -c %a "$STATE/picks.json")" 600
+check 'sources.json 600' eq "$(stat -c %a "$STATE/sources.json")" 600
 
 # --- битый picks.json не перезаписывается молча ---
 cp "$STATE/picks.json" "$TMP/picks.ok.json"
@@ -133,6 +150,21 @@ $BIN/wallpaper-colors pick 0 >/dev/null
 after=$(find "$STATE/backups" -type f | wc -l)
 check 'ручная правка создаёт новый бэкап' test "$after" -eq "$((before + 1))"
 check 'ручная правка сохранена в бэкапе' grep -Rqs '# user edit' "$STATE/backups"
+
+# Ручная правка перекрашенной темы не должна переклассифицировать исходный
+# пользовательский бэкап в stock: иначе reset/uninstall вернут сток вместо
+# палитры пользователя. Воспроизводим запись без backup_kind (старая миграция).
+jq '."wallpaper-glass" |= del(.backup_kind)' "$STATE/managed.json" >"$TMP/m.json"
+mv "$TMP/m.json" "$STATE/managed.json"
+$BIN/wallpaper-colors mode auto >/dev/null
+printf '# accent edit\n' >>"$THEMES/wallpaper-glass/colors.toml"
+printf '# another wallpaper\n' >"$CUR/bg-kind.jpg"
+ln -sfn "$CUR/bg-kind.jpg" "$CUR/background"
+$BIN/wallpaper-colors sync >/dev/null
+check 'ручная правка не меняет backup_kind=user' \
+  eq "$(jq -r '."wallpaper-glass".backup_kind' "$STATE/managed.json")" user
+check 'исходный бэкап остался в managed.json' \
+  grep -Rqs 'original theme palette' "$STATE/backups"
 
 $BIN/wallpaper-colors mode dark >/dev/null
 check 'mode → state' eq "$(file "$STATE/mode")" dark
@@ -337,11 +369,18 @@ printf '{}\n' >"$STATE/managed.json"
 printf '{}\n' >"$STATE/picks.json"
 printf 'wallpaper-glass\n' >"$CUR/theme.name"
 
+mkdir -p "$TMP/my..dir/omarchy" "$TMP/share/omarchy"
 check 'OMARCHY_PATH без .. принимается' \
-  eq "$(OMARCHY_PATH=/tmp/share/omarchy bash -c 'source "$1"; omarchy_root' _ "$BIN/common.sh")" \
-  /tmp/share/omarchy
-check 'OMARCHY_PATH с .. отвергается' \
-  eq "$(OMARCHY_PATH=/tmp/../etc bash -c 'source "$1"; omarchy_root' _ "$BIN/common.sh")" \
+  eq "$(OMARCHY_PATH="$TMP/share/omarchy" bash -c 'source "$1"; omarchy_root' _ "$BIN/common.sh")" \
+  "$TMP/share/omarchy"
+check 'OMARCHY_PATH с .. как именем каталога принимается' \
+  eq "$(OMARCHY_PATH="$TMP/my..dir/omarchy" bash -c 'source "$1"; omarchy_root' _ "$BIN/common.sh")" \
+  "$TMP/my..dir/omarchy"
+check 'OMARCHY_PATH с компонентом .. отвергается' \
+  eq "$(OMARCHY_PATH="$TMP/share/../etc" bash -c 'source "$1"; omarchy_root' _ "$BIN/common.sh")" \
+  /usr/share/omarchy
+check 'OMARCHY_PATH несуществующий заменяется стоковым' \
+  eq "$(OMARCHY_PATH="$TMP/nonexistent/omarchy" bash -c 'source "$1"; omarchy_root' _ "$BIN/common.sh")" \
   /usr/share/omarchy
 check 'нечисловой таймаут не ломает CLI' \
   bash -c 'OMARCHY_ACCENT_MATUGEN_TIMEOUT=abc "$1" mode >/dev/null 2>&1' _ "$BIN/wallpaper-colors"

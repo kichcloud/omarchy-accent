@@ -167,4 +167,19 @@ check 'перезапись видео в ту же секунду меняет 
 write_thumb_stub
 rm -f "$STUBS/ffmpeg"
 
+# --- кэш кадров не растёт бесконечно при смене видеообоев ---
+ln -nsf "$VIDEO" "$CUR/background"
+rm -f "$STATE/sources.json" "$STATE/frames"/*.png
+for i in $(seq 1 12); do
+  printf 'V%s payload\n' "$i" >"$VIDEO"
+  touch -d "@1577836${i}00.123456789" "$VIDEO"
+  rm -f "$STATE/sources.json"
+  "$BIN/wallpaper-colors" sources >/dev/null 2>&1 || true
+done
+count=$(find "$STATE/frames" -maxdepth 1 -type f -name '*.png' | wc -l)
+check 'кэш кадров ограничен 8 файлами' test "$count" -le 8
+check 'последний кадр на месте' \
+  bash -c 'test "$(find "$1" -maxdepth 1 -type f -name "*.png" | wc -l)" -gt 0' \
+  _ "$STATE/frames"
+
 report

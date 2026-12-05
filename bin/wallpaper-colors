@@ -24,7 +24,9 @@ tmp=
 # отклоняются: зависший matugen/омarchy не должен вешать службу.
 clamp_timeout() {
   local v=$1 lo=$2 hi=$3 fallback=$4
-  [[ $v =~ ^[0-9]+$ ]] && (( 10#$v >= lo && 10#$v <= hi )) || v=$fallback
+  # Ограничиваем и длину: 20+ цифр переполняют bash-арифметику и могут
+  # неожиданно пройти проверку диапазона.
+  [[ $v =~ ^[0-9]{1,6}$ ]] && (( 10#$v >= lo && 10#$v <= hi )) || v=$fallback
   printf '%s\n' "$v"
 }
 matugen_timeout=$(clamp_timeout "${OMARCHY_ACCENT_MATUGEN_TIMEOUT:-20}" 1 300 20)
@@ -65,18 +67,24 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [[ ! -d $state/backups ]]; then
-  mkdir -p "$state" "$state/backups"
-fi
-work=$(mktemp -d "$state/.work.XXXXXX")
-[[ -f $picks ]] || printf '{}\n' | state_write "$picks"
-[[ -f $managed ]] || printf '{}\n' | state_write "$managed"
-
 fail() {
   log_error "$*"
   printf '%s\n' "$*" >&2
   return 1
 }
+
+# Остальные критические каталоги (frames, оверлей темы) проверяются на
+# симлинки; backups не должен быть исключением — иначе cp/mktemp писали бы
+# копии палитр через симлинк в чужой каталог.
+if [[ -L $state/backups ]]; then
+  fail "unsafe backups directory: $state/backups"
+  exit 1
+fi
+mkdir -p "$state" "$state/backups" || exit 1
+chmod 700 "$state/backups" 2>/dev/null || true
+work=$(mktemp -d "$state/.work.XXXXXX")
+[[ -f $picks ]] || printf '{}\n' | state_write "$picks"
+[[ -f $managed ]] || printf '{}\n' | state_write "$managed"
 
 need_tools() {
   if ! require_deps matugen jq sha256sum timeout; then
@@ -87,7 +95,7 @@ need_tools() {
 
 source_colors() {
   local out
-  if ! out=$(timeout "$matugen_timeout" matugen image "$matugen_image" \
+  if ! out=$(timeout --kill-after=5s "$matugen_timeout" matugen image "$matugen_image" \
     --show-source-colors --dry-run --json hex 2>/dev/null); then
     fail "matugen could not read the wallpaper"
     return 1
@@ -148,6 +156,18 @@ from_git() { [[ -e $themes/$theme/.git ]]; }
 # Файла off может не быть: его создаёт только reset. Так CLI не пишет на диск
 # при каждом запуске.
 is_off() { [[ -f $off ]] && grep -qxF -- "$theme" "$off"; }
+# Индекс приходит из CLI и из picks.json — внешние данные. Bash-арифметика
+# молча переполняется на 2^63: 9223372036854775808 превращается в отрицательное
+# число, а 18446744073709551617 — в единицу. Ограничиваем разрядность и
+# нормализуем ведущие нули ("08" иначе считалось бы восьмеричным).
+parse_index() {
+  local v=$1
+  [[ $v =~ ^[0-9]+$ ]] || return 1
+  while [[ $v == 0?* ]]; do v=${v#0}; done
+  (( ${#v} <= 9 )) || return 1
+  printf '%s\n' "$((10#$v))"
+}
+
 # Битый picks.json — ошибка, а не тихий сброс выбора для всех обоев.
 picked() {
   local v
@@ -155,7 +175,7 @@ picked() {
   # Нечисловое значение прежде попадало в арифметику и давало unbound variable
   # без диагностики. Теперь отказ явный, а picks.json остаётся нетронутым.
   if ! v=$(jq -r --arg i "$image" '.[$i] // 0' "$picks" 2>/dev/null) ||
-     [[ ! $v =~ ^[0-9]+$ ]]; then
+     ! v=$(parse_index "$v"); then
     fail "corrupt picks.json"
     return 1
   fi
@@ -165,23 +185,30 @@ picked() {
 # Одно чтение managed.json на команду вместо трёх jq-процессов.
 managed_load() {
   local rec
-  local -a f=()
   m_present=0
   m_backup=
   m_hash=
   m_kind=
   managed_ready=1
   [[ -f $managed ]] || return 0
-  rec=$(jq -r --arg t "$theme" \
+  rec=$work/managed.rec
+  # backup приходит из внешнего managed.json: перевод строки в нём сдвигал
+  # поля при построчном разборе (hash становился «второй строкой», kind —
+  # хэшем) и терял настоящий путь бэкапа. Разделяем NUL, как в uninstall.
+  jq -j --arg t "$theme" \
     'if has($t) then
-       "1", (.[$t].backup // ""), (.[$t].hash // ""), (.[$t].backup_kind // "")
-     else "0", "", "", "" end' \
-    "$managed") || return 1
-  mapfile -t -n 4 f <<<"$rec"
-  m_present=${f[0]:-0}
-  m_backup=${f[1]:-}
-  m_hash=${f[2]:-}
-  m_kind=${f[3]:-}
+       "1", "\u0000", (.[$t].backup // ""), "\u0000",
+       (.[$t].hash // ""), "\u0000", (.[$t].backup_kind // ""), "\u0000"
+     else "0", "\u0000", "\u0000", "\u0000", "\u0000" end' \
+    "$managed" >"$rec" 2>/dev/null || return 1
+  # Все четыре чтения идут из ОДНОГО открытого файла: `<"$rec"` у каждого
+  # read открывал бы файл заново и вернул бы первое же поле четыре раза.
+  {
+    IFS= read -r -d '' m_present || true
+    IFS= read -r -d '' m_backup || true
+    IFS= read -r -d '' m_hash || true
+    IFS= read -r -d '' m_kind || true
+  } <"$rec"
   return 0
 }
 set_managed() {
@@ -192,34 +219,48 @@ set_managed() {
   # до первой перекраски. $m_backup прочитан managed_load.
   [[ -n $m_backup ]] && backup=$m_backup
   [[ -n $m_kind ]] && kind=$m_kind
+  # Единый путь записи: state_write отвергает симлинк и необычную цель
+  # (каталог) вместо файла и сам выставляет 600.
   jq --arg t "$theme" --arg b "$backup" --arg h "$hash" --arg i "$image" \
     --arg k "$kind" \
     '.[$t] = {backup:$b, hash:$h, image:$i, backup_kind:$k}' \
-    "$managed" >"$work/managed.json" || return 1
-  mv -f "$work/managed.json" "$managed" || return 1
+    "$managed" | state_write "$managed" || return 1
 }
 
 # Откуда взят бэкап: из стоковой темы или из пользовательского оверлея.
 # Раньше это угадывали по отличию только в accent — и теряли пользовательскую
 # палитру, если она отличалась от стока лишь акцентом. Теперь признак явный;
 # для старых записей без поля он выводится один раз эвристикой.
+# $3 — происхождение бэкапа:
+#   1 — только что снят с уже сгенерированной палитры (managed.json утерян),
+#       «Тема по умолчанию» обязана вернуть сток, а не этот же генерат;
+#   2 — первая запись, бэкап — существующий файл пользователя: признак явный,
+#       старая эвристика «отличается только accent» здесь опасна;
+#   0 — старая запись без поля backup_kind, применяем эвристику один раз.
 backup_kind_for() {
-  local backup=$1 target=$2 stock
+  local backup=$1 target=$2 origin=$3 stock
   [[ -n $m_kind ]] && { printf '%s\n' "$m_kind"; return 0; }
   stock=$(stock_theme_dir "$theme")
-  # Новые записи: бэкап побайтово равен стоку — значит это исходная тема.
-  if [[ -f $stock/colors.toml ]] && { [[ -z $backup ]] || cmp -s "$backup" "$stock/colors.toml"; }; then
+  if (( origin == 1 )); then
     printf 'stock\n'
-  # Старые записи без поля: генерат отличался от текущего только accent.
-  elif plugin_palette_backup "$backup" "$target"; then
+    return 0
+  fi
+  if (( origin == 2 )); then
+    if [[ -f $stock/colors.toml ]] && { [[ -z $backup ]] || cmp -s "$backup" "$stock/colors.toml"; }; then
+      printf 'stock\n'
+    else
+      printf 'user\n'
+    fi
+    return 0
+  fi
+  if plugin_palette_backup "$backup" "$target"; then
     printf 'stock\n'
   else
     printf 'user\n'
   fi
 }
 drop_managed() {
-  jq --arg t "$theme" 'del(.[$t])' "$managed" >"$work/managed.json" || return 1
-  mv -f "$work/managed.json" "$managed" || return 1
+  jq --arg t "$theme" 'del(.[$t])' "$managed" | state_write "$managed" || return 1
 }
 # Один процесс вместо конвейера sha256sum | cut.
 file_hash() {
@@ -238,9 +279,10 @@ valid_hex() { [[ $1 =~ ^#[0-9a-fA-F]{6}$ ]]; }
 resolve_backup() {
   local path=$1 candidate
   [[ -n $path ]] || return 0
-  [[ -f $path ]] && { printf '%s\n' "$path"; return 0; }
-  candidate=$state/backups/${path##*/}
-  [[ -f $candidate ]] && { printf '%s\n' "$candidate"; return 0; }
+  # Легитимные бэкапы всегда лежат в state/backups. При переносе state
+  # managed.json ещё ссылается на старый путь — ищем копию по имени здесь.
+  candidate=${STATE_DIR:-${STATE:-}}/backups/${path##*/}
+  [[ -f $candidate && ! -L $candidate ]] && { printf '%s\n' "$candidate"; return 0; }
   printf '%s\n' "$path"
 }
 
@@ -259,7 +301,7 @@ plugin_palette_backup() {
 }
 
 reapply() {
-  OMARCHY_THEME_SKIP_BACKGROUND=1 timeout "$theme_timeout" \
+  OMARCHY_THEME_SKIP_BACKGROUND=1 timeout --kill-after=5s "$theme_timeout" \
     omarchy theme set "$theme" >/dev/null
 }
 
@@ -328,7 +370,7 @@ resolve_matugen_image() {
     extract=(ffmpegthumbnailer -i "$image" -o "$tmp" -s 1536 -q 8 -c png)
   elif command -v ffmpeg >/dev/null 2>&1; then
     if command -v ffprobe >/dev/null 2>&1; then
-      seconds=$(timeout "$matugen_timeout" ffprobe -v error \
+      seconds=$(timeout --kill-after=5s "$matugen_timeout" ffprobe -v error \
         -show_entries format=duration -of default=nw=1:nk=1 -i "$image" 2>/dev/null || true)
       if [[ $seconds =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
         seek=$(awk -v s="$seconds" 'BEGIN { printf "%.2f", s * 0.1 }')
@@ -342,7 +384,7 @@ resolve_matugen_image() {
     return 1
   fi
 
-  if ! timeout "$matugen_timeout" "${extract[@]}" >/dev/null 2>&1 || [[ ! -s $tmp ]]; then
+  if ! timeout --kill-after=5s "$matugen_timeout" "${extract[@]}" >/dev/null 2>&1 || [[ ! -s $tmp ]]; then
     rm -f -- "$tmp"
     fail "could not extract a frame from the video wallpaper"
     return 1
@@ -353,6 +395,16 @@ resolve_matugen_image() {
   fi
   tmp=  # mv забрал файл: cleanup() не должен трогать несуществующий путь
   chmod 600 -- "$frame" || true
+  # Кадр кэшируется по идентичности видео, но без очистки каталог рос бы
+  # бесконечно при смене обоев. Держим несколько последних. Под state-lock'ом
+  # параллельных читателей нет; при необходимости старый кадр извлечётся
+  # заново. Только что созданный кадр не удаляем — он ещё нужен matugen.
+  local keep=8 stale
+  while IFS= read -r stale; do
+    [[ $stale == "$frame" ]] && continue
+    rm -f -- "$stale"
+  done < <(find "$frames" -maxdepth 1 -type f -name '*.png' -printf '%T@\t%p\n' \
+             2>/dev/null | sort -n | head -n "-$keep" | cut -f2-)
   matugen_image=$frame
 }
 
@@ -377,15 +429,44 @@ cache_read() {
 
   mapfile -t rec <"$out"
   (( ${#rec[@]} >= 7 )) || return 1
-  cached_mode=${rec[0]}
-  cached_theme=${rec[1]}
-  cached_active=${rec[2]}
-  cached_palettes=${rec[3]}
-  cached_colors=${rec[4]}
-  sources_json=${rec[5]}
+  # Глобалы публикуются только после ВСЕХ проверок: иначе отклонённый кэш
+  # оставлял бы старые значения в cached_palettes, и cold-путь брал бы их.
+  local mode_v=${rec[0]} theme_v=${rec[1]} active_v=${rec[2]}
+  local pal_v=${rec[3]} cols_v=${rec[4]} src_v=${rec[5]}
   printf '%s\n' "${rec[@]:6}" >"$srcfile"
   mapfile -t src_colors <"$srcfile"
   (( ${#src_colors[@]} > 0 )) || return 1
+  # Кэш — тоже внешние данные: свежие источники проходят valid_hex(), а
+  # прочитанные из sources.json раньше проверялись только на «непустоту».
+  local c
+  for c in "${src_colors[@]}"; do
+    valid_hex "$c" || return 1
+  done
+  # Палитры и образцы из sources.json — тоже внешние данные. Раньше проверялись
+  # только source-цвета: подмена .palettes[n] проносила произвольный TOML в
+  # colors.toml, потому что colors.jq на тёплом пути не вызывается.
+  # Каждая строка палитры — либо `key = "#rrggbb"`, либо `mode = "dark|light"`.
+  [[ $mode_v == auto || $mode_v == dark || $mode_v == light ]] || return 1
+  if ! jq -ne --argjson pal "$pal_v" --argjson cols "$cols_v" '
+      ($pal | type == "array") and ($pal | length > 0)
+      and ($pal | all(
+        type == "string" and
+        (split("\n") | map(select(length > 0)) | all(
+          test("^[A-Za-z_][A-Za-z0-9_]* = \"#[0-9a-fA-F]{6}\"$") or
+          test("^mode = \"(dark|light)\"$")
+        ))
+      ))
+      and ($cols | type == "array") and ($cols | length == ($pal | length))
+      and ($cols | all(test("^#[0-9a-fA-F]{6}$")))
+    ' >/dev/null 2>&1; then
+    return 1
+  fi
+  cached_mode=$mode_v
+  cached_theme=$theme_v
+  cached_active=$active_v
+  cached_palettes=$pal_v
+  cached_colors=$cols_v
+  sources_json=$src_v
   cache_hit=1
 }
 
@@ -429,7 +510,7 @@ build_palettes() {
     # Старый matugen без подкоманды `color` — откатываемся на декодирование
     # обоев по индексу источника.
     if (( use_image == 0 )); then
-      if ! out=$(timeout "$matugen_timeout" matugen color hex "$c" \
+      if ! out=$(timeout --kill-after=5s "$matugen_timeout" matugen color hex "$c" \
         --dry-run --mode "$mode" --json hex 2>/dev/null); then
         use_image=1
       fi
@@ -438,7 +519,7 @@ build_palettes() {
       # Кадр нужен только этому фолбэку. При кэше источников и рабочем
       # `matugen color` конвертер видео вызывать не обязательно.
       resolve_matugen_image || return 1
-      if ! out=$(timeout "$matugen_timeout" matugen image "$matugen_image" \
+      if ! out=$(timeout --kill-after=5s "$matugen_timeout" matugen image "$matugen_image" \
         --dry-run --mode "$mode" --source-color-index "$i" --json hex 2>/dev/null); then
         fail "matugen color generation failed"
         return 1
@@ -502,7 +583,7 @@ active_index() {
     return 0
   fi
   if [[ -n $idx_hint ]]; then
-    idx=$idx_hint
+    idx=$((10#$idx_hint))
   else
     idx=$(picked) || return 1
   fi
@@ -527,8 +608,7 @@ publish_cache() {
     --argjson c "$colors_json" \
     '{schema:$sc, theme:$t, image:$i, ident:$id, mtime_ns:$mt, size:$sz, mode:$m, active:$a,
       locked:false, sources:$src, palettes:$pal, colors:$c}' \
-    >"$work/sources.json" || return 1
-  mv -f "$work/sources.json" "$cache"
+    | state_write "$cache" || return 1
 }
 
 sync_locked() {
@@ -546,9 +626,14 @@ sync_locked() {
     ensure_cache || return 1
   fi
 
-  local target idx palette backup prevhash newhash need_manage=0 kind
+  local target idx palette backup prevhash newhash need_manage=0 kind kind_origin=0
+  local orig_backup kind_backup
   managed_load || return 1
   newhash=$m_hash
+  # Исходный указатель бэкапа сохраняем до возможной перезаписи локальной
+  # переменной свежей копией ручной правки: эвристика backup_kind обязана
+  # сравнивать именно его, иначе пользовательская палитра станет «stock».
+  orig_backup=$m_backup
   idx=$(active_index) || return 1
   (( idx >= 0 )) || idx=0
   if ! palette=$(jq -r --argjson i "$idx" '.[$i] // empty' <<<"$palettes_json"); then
@@ -566,23 +651,28 @@ sync_locked() {
   target=$themes/$theme/colors.toml
   mkdir -p "$themes/$theme"
   backup=$m_backup
-  if [[ $m_present == 1 ]]; then
-    prevhash=$m_hash
-    # Пользователь мог изменить сгенерированный файл: не затираем его без бэкапа.
+  prevhash=$m_hash
+  if printf '%s\n' "$palette" | cmp -s - "$target"; then
+    # Палитра уже на месте. Обычно ничего не делаем, но если managed.json
+    # потерял запись, оверлей остаётся неуправляемым: reset/uninstall не смогут
+    # его вернуть, а каждый sync создавал бы новый осиротевший бэкап.
+    if (( ! m_present )); then
+      if [[ -f $target ]]; then
+        backup=$(mktemp "$state/backups/$theme.XXXXXX.toml")
+        cp -f -- "$target" "$backup" || { fail "could not back up $target"; return 1; }
+        kind_origin=1
+      fi
+      newhash=$(file_hash "$target")
+      need_manage=1
+    fi
+  else
+    (( m_present )) || kind_origin=2
+    # Пользователь мог изменить сгенерированный файл: не затираем без бэкапа.
+    # Если файла нет, сохраняем уже записанный указатель на исходный бэкап.
     if [[ -f $target ]] && { [[ -z $prevhash ]] || [[ $(file_hash "$target") != "$prevhash" ]]; }; then
       backup=$(mktemp "$state/backups/$theme.XXXXXX.toml")
       cp -f -- "$target" "$backup" || { fail "could not back up $target"; return 1; }
     fi
-  elif [[ -f $target ]]; then
-    backup=$(mktemp "$state/backups/$theme.XXXXXX.toml")
-    cp -f -- "$target" "$backup" || { fail "could not back up $target"; return 1; }
-  else
-    backup=
-  fi
-
-  if printf '%s\n' "$palette" | cmp -s - "$target"; then
-    : # палитра не изменилась
-  else
     tmp=$(mktemp "$themes/$theme/.colors.XXXXXX")
     printf '%s\n' "$palette" >"$tmp"
     mv -f "$tmp" "$target"; tmp=
@@ -590,9 +680,18 @@ sync_locked() {
     need_manage=1
   fi
 
-  kind=$(backup_kind_for "$backup" "$target")
+  # Не помечаем свежий бэкап как пользовательский автоматически: если это
+  # снятая плагином генерация, «Тема по умолчанию» должна вернуть сток, а не
+  # тот же accent.backup_kind_for различает оба случая по содержимому.
+  # Для уже управляемой темы ($m_present) роли играет только ИСХОДНЫЙ бэкап:
+  # свежая копия ручной правки никуда не записывается и не должна менять
+  # классификацию. Для новой записи (origin 1/2) используем как раз свежий.
+  kind_backup=$backup
+  if (( m_present )); then kind_backup=$orig_backup; fi
+  kind=$(backup_kind_for "$kind_backup" "$target" "$kind_origin")
   if (( need_manage )); then
-    set_managed "$backup" "$newhash" "$kind" || return 1
+    set_managed "$backup" "$newhash" "$kind" ||
+      { fail "could not write $managed"; return 1; }
   fi
 
   # Если пока мы собирали палитру тему сменили извне, не перезаписываем
@@ -610,7 +709,7 @@ sync_locked() {
     fi
   fi
 
-  publish_cache "$idx" || return 1
+  publish_cache "$idx" || { fail "could not write $cache"; return 1; }
   clear_error
 }
 
@@ -624,7 +723,7 @@ sources_locked() {
   fi
   need_tools || return 1
   ensure_cache || return 1
-  publish_cache || return 1
+  publish_cache || { fail "could not write $cache"; return 1; }
   # last-error стирает только успешный sync/reset/install. Чтение панели не
   # должно прятать ошибку, которую само не исправило: иначе сбой apply
   # становится невидимым, а палитра в current/theme остаётся старой.
@@ -643,8 +742,11 @@ sources_locked() {
 sources() { lock_and_read && sources_locked; }
 
 pick() {
-  local n=${1:-}
-  [[ $n =~ ^[0-9]+$ ]] || { echo "usage: wallpaper-colors pick <index>" >&2; return 2; }
+  local n
+  if ! n=$(parse_index "${1:-}"); then
+    echo "usage: wallpaper-colors pick <index>" >&2
+    return 2
+  fi
   lock_and_read || return 1
   if from_git; then
     echo "theme is managed by git; picking is unavailable" >&2
@@ -664,20 +766,17 @@ pick() {
   prev_pick=$(picked) || return 1
   if [[ $n == 0 ]]; then
     if [[ $prev_pick != 0 ]]; then
-      jq --arg i "$image" 'del(.[$i])' "$picks" >"$work/picks.json" ||
+      jq --arg i "$image" 'del(.[$i])' "$picks" | state_write "$picks" ||
         { fail "could not update $picks"; return 1; }
-      mv -f "$work/picks.json" "$picks"
     fi
   elif [[ $prev_pick != $n ]]; then
-    jq --arg i "$image" --argjson n "$n" '.[$i] = $n' "$picks" >"$work/picks.json" ||
+    jq --arg i "$image" --argjson n "$n" '.[$i] = $n' "$picks" | state_write "$picks" ||
       { fail "could not update $picks"; return 1; }
-    mv -f "$work/picks.json" "$picks"
   fi
   # Снимаем off только после успешной записи выбора: при ошибке jq тема
   # останется в прежнем состоянии, а не потеряет и выбор, и пометку off.
   if is_off; then
-    grep -vxF -- "$theme" "$off" >"$work/off" || true
-    mv -f "$work/off" "$off"
+    { grep -vxF -- "$theme" "$off" || true; } | state_write "$off" || return 1
   fi
   idx_hint=$n
   sync_locked
@@ -692,22 +791,52 @@ reset() {
     managed_theme=1
     backup=$(resolve_backup "$m_backup")
     stock=$(stock_theme_dir "$theme")
-    kind=$(backup_kind_for "$backup" "$target")
+    # Запись уже существует (m_present=1): это миграция старой записи,
+    # поэтому эвристика «только accent» уместна.
+    kind=$(backup_kind_for "$backup" "$target" 0)
     [[ $kind == stock ]] && use_stock=1
     # Для стоковой темы файл проверен backup_kind_for; для пользовательской
     # бэкап обязан существовать — partial restore хуже, чем отказ.
-    if (( ! use_stock )) && [[ -n $backup && ! -f $backup ]]; then
-      fail "backup for '$theme' is missing: $backup"
-      return 1
+    if (( ! use_stock )) && [[ -n $backup ]]; then
+      if ! safe_backup_file "$backup"; then
+        fail "unsafe backup for '$theme': $backup"
+        return 1
+      fi
     fi
   fi
 
   if (( managed_theme )); then
+    # Если оверлей есть, а исходной палитры нет, удалять его нельзя: это
+    # молча сбросило бы тему на сток. Свежая safety-копия текущего файла не
+    # является исходной палитрой и не даёт права на удаление.
+    if (( ! use_stock )) && [[ -z $backup && -f $target ]]; then
+      fail "no backup to restore for '$theme'; keeping $target"
+      return 1
+    fi
     prevhash=$m_hash
     # reset тоже перезаписывает файл: ручную правку сохраняем перед возвратом.
     if [[ -f $target ]] && [[ $(file_hash "$target") != "$prevhash" ]]; then
       safety=$(mktemp "$state/backups/$theme.XXXXXX.toml")
       cp -f -- "$target" "$safety" || { fail "could not back up $target"; return 1; }
+    fi
+    # Как и в uninstall: если стоковый colors.toml исчез (тема обновлена или
+    # OMARCHY_PATH указывает в другое место), бэкап backup_kind=stock всё равно
+    # содержит исходную палитру. Без этого отката «Тема по умолчанию» падала
+    # в cp и оставляла оверлей перекрашенным.
+    if (( use_stock )) && [[ ! -f $stock/colors.toml ]]; then
+      printf 'reset: stock colors.toml is missing, using backup: %s\n' \
+        "$stock/colors.toml" >&2
+      use_stock=0
+    fi
+    # use_stock мог переключиться в 0 УЖЕ после проверки бэкапа выше: в этом
+    # случае источником становится путь из managed.json, и он обязан пройти
+    # тот же guard. Иначе backup_kind:"stock" + отсутствующий сток давали бы
+    # чтение произвольного файла в оверлей темы.
+    if (( ! use_stock )) && [[ -n $backup ]]; then
+      if ! safe_backup_file "$backup"; then
+        fail "unsafe backup for '$theme': $backup"
+        return 1
+      fi
     fi
     if (( use_stock )); then
       source=$stock/colors.toml
@@ -723,12 +852,14 @@ reset() {
         return 1
       fi
       tmp=
-    elif [[ -f $target ]]; then
-      rm -f "$target"
     fi
+    # source пуст только при отсутствии бэкапа — такой случай выше уже
+    # отклонён, поэтому удалять оверлей здесь не нужно.
     rmdir --ignore-fail-on-non-empty "$themes/$theme" 2>/dev/null || true
-    # Сначала применяем тему, и только при успехе фиксируем сброс: иначе off
-    # заблокирует повторный sync, а current/theme останется с прежней палитрой.
+    # Заметку пишем ДО reapply: сервис сравнит theme.name с applied-theme и не
+    # примет собственный reapply за смену темы пользователем (иначе он вызвал
+    # бы лишний sync). При неудаче reapply ошибка уже записана fail(), повтор
+    # sync не блокируется — applied-theme лишь заметка, а не флаг «off».
     printf '%s\n' "$theme" | state_write "$appliedf" || return 1
     if ! reapply; then
       fail "could not refresh the active theme"
@@ -737,8 +868,8 @@ reset() {
   fi
 
   if ! is_off; then
-    { [[ -f $off ]] && cat -- "$off" || true; printf '%s\n' "$theme"; } >"$work/off"
-    mv -f "$work/off" "$off"
+    { [[ -f $off ]] && cat -- "$off" || true; printf '%s\n' "$theme"; } |
+      state_write "$off" || return 1
   fi
 
   if (( managed_theme )); then

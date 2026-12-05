@@ -22,6 +22,9 @@ run_migrations() {
   local schema file number
   schema=$(state_get schema-version)
   [[ $schema =~ ^[0-9]+$ ]] || schema=0
+  # Нормализуем ведущие нули: "08" в bash-арифметике — не восьмеричное число,
+  # а ошибка, из-за которой молча пропускались бы все миграции.
+  schema=$((10#$schema))
   for file in "$ROOT"/bin/migrations/*.sh; do
     [[ -f $file ]] || continue
     number=${file##*/}
@@ -50,9 +53,12 @@ ensure_state_file "$STATE_DIR/install.lock" || {
 }
 # `<>` не усекает файл: гонка с подменой симлинка не испортит цель.
 exec 7<>"$STATE_DIR/install.lock"
-if ! flock -n 7; then
-  echo "install: another install is already running" >&2
-  exit 0
+# Раньше параллельный install выходил с 0, не сделав работы, и сервис считал
+# установку завершившейся. Ждём и при таймауте возвращаем ошибку — сервис
+# повторит через scheduleRetry.
+if ! flock -w 30 7; then
+  echo "install: timed out waiting for another install" >&2
+  exit 1
 fi
 
 run_migrations
@@ -62,11 +68,18 @@ run_migrations
 # без bump версии в manifest не должно оставлять устаревшую копию.
 if ! cmp -s "$ROOT/bin/uninstall" "$STATE_DIR/uninstall.sh" 2>/dev/null; then
   state_write "$STATE_DIR/uninstall.sh" <"$ROOT/bin/uninstall"
-  chmod +x "$STATE_DIR/uninstall.sh"
+  chmod 700 -- "$STATE_DIR/uninstall.sh"
 fi
-# Хэш исполняемой копии: uninstall сверит себя с ним перед очисткой.
-sha256sum "$STATE_DIR/uninstall.sh" 2>/dev/null | { read -r sum rest; printf '%s\n' "$sum"; } |
-  state_write "$STATE_DIR/uninstall.sha256" || true
+# Хэш исполняемой копии: uninstall сверит себя с ним перед очисткой. Ошибка
+# записи хэша фатальна — иначе проверка целостности молча отключилась бы.
+uninstall_sum=$(sha256sum "$STATE_DIR/uninstall.sh") || {
+  echo "install: could not hash uninstall.sh" >&2
+  exit 1
+}
+printf '%s\n' "${uninstall_sum%% *}" | state_write "$STATE_DIR/uninstall.sha256" || {
+  echo "install: could not write uninstall integrity hash" >&2
+  exit 1
+}
 
 if [[ ${1:-} == --ensure ]] && [[ $(state_get install-version) == "$VERSION" ]]; then
   exit 0

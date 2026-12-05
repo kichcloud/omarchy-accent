@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+# Статические проверки QML, которые работают без установленной Omarchy:
+# entry points из манифеста, ключи локализации и PlainText для Text-синок.
+set -uo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/lib.sh"
+trap 'rm -rf "$TMP"' EXIT
+
+# Все объявленные entry points обязаны существовать.
+while IFS= read -r entry; do
+  [[ -n $entry ]] || continue
+  check "entry point $entry существует" test -f "$ROOT/$entry"
+done < <(jq -r '.entryPoints[]' "$ROOT/manifest.json")
+
+# Каждый strings.t("key") должен быть в обеих каталогах: иначе в другой
+# language панель покажет сам ключ вместо перевода.
+while IFS= read -r key; do
+  [[ -n $key ]] || continue
+  for lang in en ru; do
+    check "$lang: ключ $key" \
+      jq -e --arg k "$key" 'has($k)' "$ROOT/i18n/$lang.json" >/dev/null
+  done
+done < <(grep -rhoE 'strings\.t\("[^"]+"' "$ROOT"/*.qml |
+  sed 's/strings\.t("//; s/"$//' | sort -u)
+
+# Перевод не должен терять %1: .arg() в QML иначе подставит число не туда.
+check 'i18n: ключи и плейсхолдеры %1 совпадают в en/ru' \
+  bash -c '
+    diff <(jq -r "to_entries[] | \"\\(.key) \\(.value | scan(\"%1\") | length)\"" "$1/i18n/en.json" | sort) \
+         <(jq -r "to_entries[] | \"\\(.key) \\(.value | scan(\"%1\") | length)\"" "$1/i18n/ru.json" | sort)
+  ' _ "$ROOT"
+
+# Любой новый Text без textFormat должен быть сразу заметен: в плагине
+# используется один общий компонент T с PlainText, остальные Text-синки
+# недопустимы из-за AutoText.
+while IFS= read -r qml; do
+  texts=$(grep -c 'Text {' "$qml" || true)
+  plain=$(grep -c 'textFormat: Text.PlainText' "$qml" || true)
+  check "$(basename "$qml"): все Text с PlainText ($texts/$plain)" \
+    bash -c 'test "$1" -eq "$2"' _ "$texts" "$plain"
+done < <(find "$ROOT" -maxdepth 1 -name '*.qml' -print | sort)
+
+# pick и mode обязаны идти через одну очередь, иначе последующий finish
+# перетирает ошибку/индикатор предыдущей операции. running сбрасывается в
+# onExited, пока финализация ещё ждёт stderr — guarding только по running
+# допускает вторую операцию, поэтому блокируем по applyCount.
+# Проверяем тело busy(), а не весь файл: applyCount > 0 есть и в finish(),
+# поэтому старый grep проходил даже при `function busy() { return false }`.
+check 'BarWidget: pick/mode сериализованы через applyCount' \
+  bash -c '
+    grep -q "applyCount > 0" <<<"$(grep "function busy()" "$1")" &&
+    test "$(grep -c "root.busy()" "$1")" -ge 2
+  ' _ "$ROOT/BarWidget.qml"
+check 'BarWidget: повторное чтение при изменении state во время sources' \
+  bash -c 'test "$(grep -c "sourcesDirty" "$1")" -ge 4' _ "$ROOT/BarWidget.qml"
+# Quickshell не даёт QML-сигнала об ошибке запуска Process: без watchdog
+# панель висла бы в «Applying…» / «Reading wallpaper…», если бинарник отсутствует.
+check 'BarWidget: есть watchdog apply' \
+  grep -q 'applyStartWatchdog' "$ROOT/BarWidget.qml"
+check 'BarWidget: watchdog завершения apply считается из CLI-таймаутов' \
+  bash -c '
+    grep -q "applyDoneWatchdog.interval = root.cliBudget \* 1000" "$1" &&
+    grep -q "applyDoneWatchdog.stop()" "$1" &&
+    grep -q "OMARCHY_ACCENT_MATUGEN_TIMEOUT" "$1"
+  ' _ "$ROOT/BarWidget.qml"
+check 'BarWidget: есть watchdog чтения источников' \
+  grep -q 'sourcesWatchdog' "$ROOT/BarWidget.qml"
+check 'BarWidget:Process отмечают успешный запуск' \
+  bash -c 'test "$(grep -c "onStarted:" "$1")" -ge 2' _ "$ROOT/BarWidget.qml"
+# Общий хелпер путей используется обеими точками входа.
+check 'обе точки входа используют PathUtil.localPath' \
+  bash -c 'grep -q "PathUtil.localPath" "$1/BarWidget.qml" && grep -q "PathUtil.localPath" "$1/Service.qml"' \
+  _ "$ROOT"
+
+# Quickshell не сигналит об ошибке запуска Process: сервис также нуждается
+# в watchdog'ах, иначе running=true блокирует ретраи и синхронизацию.
+check 'Service: watchdog запуска installProc' grep -q 'installWatchdog' "$ROOT/Service.qml"
+check 'Service: watchdog запуска syncProc' grep -q 'syncWatchdog' "$ROOT/Service.qml"
+check 'Service: watchdog перезаводится после старта' \
+  bash -c 'test "$(grep -c "Watchdog.interval = " "$1")" -ge 4' _ "$ROOT/Service.qml"
+# FileView не обновляет text() сам: без reload()+onLoaded сервис сравнивал бы
+# вечно устаревшее имя темы и заметку applied-theme.
+check 'Service: FileView перечитывается по fileChanged' \
+  bash -c 'test "$(grep -c "onFileChanged: .*reload()" "$1")" -ge 2' _ "$ROOT/Service.qml"
+check 'Service: имя темы читается в onLoaded' \
+  bash -c 'test "$(grep -c "onLoaded:" "$1")" -ge 2' _ "$ROOT/Service.qml"
+check 'Service: Process отмечают успешный запуск' \
+  bash -c 'test "$(grep -c "onStarted:" "$1")" -ge 2' _ "$ROOT/Service.qml"
+check 'Service: ретраи с экспоненциальной задержкой' grep -q 'Math.pow' "$ROOT/Service.qml"
+check 'Service: активность сбрасывает лимит ретраев' grep -q 'noteActivity' "$ROOT/Service.qml"
+# После исчерпания ретраев счётчик сбрасывается только activity. Если проверка
+# installed стоит раньше вызова, смена темы при неустановленном плагине не
+# запустит повтор — recovery, обещанный комментарием, не работает.
+# noteActivity теперь вызывается после сравнения с applied-theme, в
+# themeCheckTimer: собственный reapply плагина не должен сбрасывать backoff.
+check 'Service: activity до guard installed' \
+  bash -c '
+    s=$(sed -n "/id: themeCheckTimer/,/^  }/p" "$1")
+    a=$(grep -n "noteActivity()" <<<"$s" | head -1 | cut -d: -f1)
+    g=$(grep -n "if (!root.installed) return" <<<"$s" | head -1 | cut -d: -f1)
+    test -n "$a" && test -n "$g" && test "$a" -lt "$g"
+  ' _ "$ROOT/Service.qml"
+check 'Service: activity перезаводит таймер ретраев' \
+  bash -c '
+    s=$(sed -n "/function noteActivity/,/^  }/p" "$1")
+    grep -q "retryTimer.restart()" <<<"$s"
+  ' _ "$ROOT/Service.qml"
+# Watchdog, короче легитимной работы CLI, убивает процесс и теряет результат.
+# Эксперимент: install watchdog 300 мс против install 900 мс -> marker не создан.
+# Лимиты должны считаться из тех же env-переменных, что и clamp_timeout в CLI.
+check 'Service: watchdog-и считаются из CLI-таймаутов' \
+  bash -c '
+    test "$(grep -c "Watchdog.interval = root.cliBudget \* 1000" "$1")" -eq 2 &&
+    grep -q "OMARCHY_ACCENT_MATUGEN_TIMEOUT" "$1" &&
+    grep -q "OMARCHY_ACCENT_THEME_TIMEOUT" "$1" &&
+    ! grep -q "interval = 120000" "$1" &&
+    ! grep -q "interval = 660000" "$1"
+  ' _ "$ROOT/Service.qml"
+# Читаем само выражение из Service.qml: старая проверка считала константы
+# в тесте и проходила даже при `cliBudget: 5`.
+check 'Service: cliBudget строится из CLI-таймаутов с запасом' \
+  bash -c '
+    e=$(sed -n "/readonly property int cliBudget:/,/cliTimeout(\"OMARCHY_ACCENT_THEME_TIMEOUT\"/p" "$1" | tr "\n" " ")
+    grep -Fq "6 * cliTimeout(\"OMARCHY_ACCENT_MATUGEN_TIMEOUT\", 20" <<<"$e" &&
+    grep -Fq "cliTimeout(\"OMARCHY_ACCENT_THEME_TIMEOUT\", 180" <<<"$e" &&
+    grep -Fq "+ 30" <<<"$e" &&
+    test $((6 * 20 + 180 + 30)) -gt $((20 + 2 * 20 + 180))
+  ' _ "$ROOT/Service.qml"
+check 'Service: periodic stat защищён timeout' \
+  grep -q "timeout --kill-after=5s 5 stat" "$ROOT/Service.qml"
+
+# BarWidget не должен показывать дробный/запредельный индекс как выбранный.
+check 'BarWidget: active ограничен и округлён' \
+  grep -q 'Math.floor(Number(r.active))' "$ROOT/BarWidget.qml"
+
+report

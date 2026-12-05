@@ -36,7 +36,11 @@ write_omarchy_shell_stub() {
 #!/bin/sh
 [ "${OMARCHY_SHELL_DOWN:-0}" = 1 ] && exit 1
 if [ "$1" = shell ] && [ "$2" = listPlugins ]; then
-  if grep -Fq 'io.github.kichcloud.omarchy-accent' "$HOME/.config/omarchy/shell.json" 2>/dev/null; then
+  # Для bar-widget `enabled` из listPlugins — это наличие в баре, а не любое
+  # упоминание id в shell.json (иначе тест plugins[] не проверяет код).
+  if jq -e --arg id 'io.github.kichcloud.omarchy-accent' '
+    any(.bar.layout[][]?; (if type == "string" then . else (.id // "") end) == $id)
+  ' "$HOME/.config/omarchy/shell.json" >/dev/null 2>&1; then
     printf '[{"id":"io.github.kichcloud.omarchy-accent","enabled":true}]\n'
   else
     printf '[{"id":"io.github.kichcloud.omarchy-accent","enabled":false}]\n'

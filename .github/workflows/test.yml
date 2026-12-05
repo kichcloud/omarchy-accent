@@ -5,7 +5,7 @@ on:
   pull_request:
 
 jobs:
-  isolated-tests:
+  shell-tests:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,17 +16,48 @@ jobs:
           bash -n bin/install bin/uninstall bin/common.sh bin/wallpaper-colors \
             bin/migrations/*.sh tests/*.sh
           jq -e . manifest.json i18n/en.json i18n/ru.json >/dev/null
-      - name: Isolated shell tests
+      - name: Manifest schema
+        # GitHub Actions на Ubuntu не ставит Omarchy, поэтому схему проверяем
+        # здесь явно: манифест — единственный контракт плагина с оболочкой.
+        run: |
+          jq -e '
+            .schemaVersion == 1 and
+            (.id == "io.github.kichcloud.omarchy-accent") and
+            (.name | type == "string" and length > 0) and
+            (.version | type == "string" and test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) and
+            (.kinds | type == "array" and index("service") != null and index("bar-widget") != null) and
+            (.entryPoints.service == "Service.qml") and
+            (.entryPoints.barWidget == "BarWidget.qml") and
+            (.barWidget.allowMultiple == false)
+          ' manifest.json >/dev/null
+          test -f Service.qml && test -f BarWidget.qml
+      - name: Isolated shell and static QML tests
         run: |
           bash tests/test_shell_behavior.sh
           bash tests/test_install_uninstall.sh
           bash tests/test_video_frames.sh
           bash tests/test_hardening.sh
-      - name: Plugin manifest and QML smoke test
+          bash tests/test_qml_static.sh
+
+  qml-tests:
+    runs-on: ubuntu-latest
+    # quickshell отсутствует в репозиториях Ubuntu: раньше оба runtime-набора
+    # печатали SKIP и возвращали 0, job был зелёным при нулевом покрытии.
+    container:
+      image: archlinux:base
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencies
+        run: pacman -Syu --noconfirm --needed bash git jq python3 quickshell
+      - name: QML runtime tests
+        run: |
+          bash tests/test_qml_runtime.sh
+          bash tests/test_qml_retry.sh
+      - name: Plugin validate and render
         run: |
           if command -v omarchy >/dev/null 2>&1; then
             omarchy plugin validate .
             omarchy agent look plugin . --out /tmp/omarchy-accent.png
           else
-            echo "::warning::omarchy is not installed; QML smoke test skipped"
+            echo "omarchy CLI is unavailable in this image; skipped"
           fi

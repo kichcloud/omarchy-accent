@@ -13,7 +13,6 @@ def hex:
   | [(0, 8, 4) | (. + $h / 30 | mod(12)) as $k | $l - $a * ([$k - 3, 9 - $k, 1] | min | clamp(-1; 1)) | . * 255 | round]
   | "#" + (map("0123456789abcdef" as $x | $x[. / 16 | floor:(. / 16 | floor) + 1] + $x[mod(16):mod(16) + 1]) | join(""));
 def luminance: rgb | map(if . <= 0.04045 then . / 12.92 else (. + 0.055) / 1.055 | pow(.; 2.4) end) | .[0] * 0.2126 + .[1] * 0.7152 + .[2] * 0.0722;
-def contrast($other): [luminance, ($other | luminance)] | sort | (.[1] + 0.05) / (.[0] + 0.05);
 
 # Поднимает светность, пока текст не станет читаемым на этом фоне (WCAG).
 # Яркость фона вычисляется один раз: раньше luminance($bg) пересчитывалась
@@ -61,9 +60,10 @@ def tinted($h; $s; $l): [$h, $s, $l] | hex;
   } end) as $base
 | $base.background as $bg
 
-# Канонические ANSI-оттенки слегка сдвинуты к оттенку обоев.
-| ($m.colors.source_color[$mode].color | hsl) as [$hue, $sat]
-| ($sat * 0.9 + 0.15 | clamp(0.42; 0.78)) as $sat
+# Канонические ANSI-оттенки слегка сдвинуты к оттенку обоев. Оттенок и
+# насыщенность уже вычислены выше как $sh/$ss — второй hsl не нужен.
+| $sh as $hue
+| ($ss * 0.9 + 0.15 | clamp(0.42; 0.78)) as $sat
 | (if $mode == "dark" then [0.70, 0.77, 1.08] else [0.42, 0.34, 1.12] end) as [$lit, $brightlit, $brightsat]
 | {red: [2, 1, 1], orange: [28, 1, 1.02], yellow: [48, 1, 1.05], green: [122, 0.92, 1],
    cyan: [186, 0.95, 0.98], blue: [218, 1, 0.98], magenta: [292, 0.95, 1]}
@@ -80,4 +80,10 @@ def tinted($h; $s; $l): [$h, $s, $l] | hex;
 # Первой строкой отдаём тот же accent, который реально попадёт в colors.toml:
 # raw primary мог быть сильнее изменён readable() ради контраста, и образец
 # в панели тогда врал пользователю. Один jq на цвет, как и раньше.
+# Вывод matugen — внешние данные. Проверяем ВСЕ значения, а не только первый
+# образец: selection берётся из палитры напрямую и без этой проверки мог внести
+# в colors.toml произвольные строки (вплоть до новых TOML-ключей).
+| if ([to_entries[] | select(.key != "mode") | .value
+       | (type == "string" and test("^#[0-9a-fA-F]{6}$"))] | all | not)
+  then error("colors.jq: invalid color in palette") else . end
 | .accent, (to_entries[] | "\(.key) = \"\(.value)\"")

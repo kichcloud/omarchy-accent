@@ -67,23 +67,14 @@ state_reject_symlink() {
 state_write() {
   local path=$1 tmp
   state_reject_symlink "$path" || return 1
+  # mv заменяет путь, но если цель — каталог, он положит temp ВНУТРЬ и
+  # chmod 600 применится к каталогу. Отвергаем любую необычную цель.
+  [[ ! -e $path || -f $path ]] || {
+    echo "common: refusing non-regular state file: $path" >&2
+    return 1
+  }
   tmp=$(mktemp "${path}.XXXXXX") || return 1
   if ! cat >"$tmp"; then
-    rm -f -- "$tmp"
-    return 1
-  fi
-  if ! mv -f -- "$tmp" "$path"; then
-    rm -f -- "$tmp"
-    return 1
-  fi
-  chmod 600 -- "$path" 2>/dev/null || true
-}
-
-state_append() {
-  local path=$1 line=$2 tmp
-  state_reject_symlink "$path" || return 1
-  tmp=$(mktemp "${path}.XXXXXX") || return 1
-  if ! { [[ -f $path ]] && cat -- "$path"; printf '%s\n' "$line"; } >"$tmp"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -112,7 +103,9 @@ ensure_state_file() {
 # Имя темы используется как имя каталога и как аргумент внешних команд.
 # Ведущий '-' запрещён: grep и подкоманды иначе принимают имя за опцию.
 valid_theme_name() {
-  [[ -n $1 && $1 =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ && $1 != . && $1 != .. ]]
+  # Первый символ — не точка: omarchy-theme-set отвергает имена вида `.*`,
+  # поэтому оверлей для такого имени всё равно нельзя применить.
+  [[ -n $1 && $1 =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ && $1 != . && $1 != .. ]]
 }
 
 # Видео-обои: тот же набор расширений, что у Omarchy и карусели обоев.
@@ -120,11 +113,30 @@ is_video_path() {
   [[ ${1,,} =~ \.(mp4|m4v|mov|webm|mkv|avi)$ ]]
 }
 
+# Путь бэкапа приходит из managed.json — это внешние данные. Разрешаем только
+# абсолютный путь без `..` и обычный файл: cp по симлинку/FIFO/устройству мог
+# увести чтение за пределы оверлея или заблокироваться.
+safe_backup_file() {
+  local p=$1 base=${STATE_DIR:-${STATE:-}}
+  [[ $p == /* ]] || return 1
+  [[ /$p/ == */../* ]] && return 1
+  # Путь из managed.json — внешние данные. Читать разрешаем только обычные
+  # файлы внутри state/backups: иначе подменённая запись открыла бы чтение
+  # произвольного файла пользователя и скопировала бы его в colors.toml.
+  [[ -n $base ]] || return 1
+  [[ $p == "$base/backups/"* ]] || return 1
+  [[ ! -L ${p%/*} ]] || return 1
+  [[ -f $p && ! -L $p ]]
+}
+
 # Общая проверка «корня» из окружения: абсолютный путь без `..` и без
 # симлинков в компонентах. Возвращает 1 для чужого/подменённого пути.
 safe_root() {
   local p=$1
-  [[ $p == /* && $p != *".."* ]] || return 1
+  [[ $p == /* ]] || return 1
+  # `..` отвергается только как компонент пути. Подстрочная проверка
+  # отклоняла бы легальные каталоги вроде /srv/my..data/omarchy.
+  [[ /$p/ == */../* ]] && return 1
   while [[ $p == /* && $p != / ]]; do
     [[ ! -L $p ]] || return 1
     p=${p%/*}
@@ -137,6 +149,9 @@ safe_root() {
 omarchy_root() {
   local p=${OMARCHY_PATH:-/usr/share/omarchy}
   safe_root "$p" || p=/usr/share/omarchy
+  # Несуществующий корень привёл бы к неверной классификации бэкапа как
+  # пользовательского и к потере палитры при uninstall.
+  [[ -d $p ]] || p=/usr/share/omarchy
   printf '%s\n' "$p"
 }
 
@@ -159,15 +174,29 @@ theme_lock_dir() {
 # Уведомление об отсутствующей зависимости показываем один раз на установку.
 check_dep() {
   local cmd=$1 marker
-  command -v "$cmd" >/dev/null && return 0
+  if command -v "$cmd" >/dev/null; then
+    # Зависимость установлена позже: снимаем маркер, чтобы последующий сбой
+    # снова показал уведомление, а не игнорировался бы навсегда.
+    rm -f -- "$STATE_DIR/missing-$cmd" 2>/dev/null || true
+    return 0
+  fi
   ensure_state
   marker=$STATE_DIR/missing-$cmd
   [[ -e $marker ]] && return 1
-  ensure_state_file "$marker" || true
+  # Маркер ставим только после УСПЕШНОЙ отправки: если уведомление упало,
+  # следующий запуск повторит попылку, а не сочтёт её сделанной. Если
+  # уведомлять нечем, маркер всё равно ставим — повторять нечего.
+  local notified=0
   if command -v omarchy-notification-send >/dev/null; then
-    omarchy-notification-send -u critical "Omarchy Accent: missing dependency" \
-      "Install '$cmd' to enable Omarchy Accent" >/dev/null 2>&1 || true
+    if timeout --kill-after=5s 5 omarchy-notification-send -u critical \
+        "Omarchy Accent: missing dependency" \
+        "Install '$cmd' to enable Omarchy Accent" >/dev/null 2>&1; then
+      notified=1
+    fi
+  else
+    notified=1
   fi
+  if (( notified )); then ensure_state_file "$marker" || true; fi
   return 1
 }
 

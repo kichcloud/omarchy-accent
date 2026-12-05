@@ -4,6 +4,7 @@ import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "PathUtil.js" as PathUtil
 
 // Кнопка в баре и панель выбора акцента/режима. Поверхности, прозрачность
 // и курсор остаются за штатными механизмами Omarchy.
@@ -14,7 +15,7 @@ Panel {
 
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
-  readonly property string bin: decodeURIComponent(String(Qt.resolvedUrl("bin/wallpaper-colors")).replace(/^file:\/\//, ""))
+  readonly property string bin: PathUtil.localPath(Qt.resolvedUrl("bin/wallpaper-colors"))
   readonly property color fg: root.bar ? root.bar.foreground : Commons.Color.foreground
   readonly property string fontFamily: root.bar ? root.bar.fontFamily : Style.font.family
   // Как и в Service.qml, путь строится только из HOME: env-переопределение
@@ -28,6 +29,15 @@ Panel {
   property bool locked: false
   property bool loading: false
   property bool applying: false
+  // Изменение state, пришедшее во время уже идущего чтения, не должно
+  // теряться: после завершения текущего sources делаем ещё один проход.
+  property bool sourcesDirty: false
+  // Счётчик apply-операций: pick и mode не должны перетирать статус/ошибку друг друга.
+  property int applyCount: 0
+  property var activeProc: null
+  // Prev-stateError нужен, чтобы отличить появление ошибки от её исчезновения
+  // после успешного фонового sync (тогда старую applyError пора убрать).
+  property string prevStateError: ""
   // Два независимых канала ошибок: повторное чтение sources не должно
   // стирать сообщение о неудачном pick/mode (раньше стирало через 300 мс).
   property string sourceError: ""
@@ -48,6 +58,17 @@ Panel {
     { id: "light", name: strings.t("mode.light") }
   ]
 
+  // Бюджет завершения повторяет clamp_timeout в wallpaper-colors: watchdog
+  // не должен обрывать легитимный pick/mode (matugen + omarchy theme set).
+  function cliTimeout(name, fallback, lo, hi) {
+    var raw = Quickshell.env(name) || ""
+    if (!/^[0-9]{1,6}$/.test(raw)) return fallback
+    var v = parseInt(raw, 10)
+    return (v >= lo && v <= hi) ? v : fallback
+  }
+  readonly property int cliBudget: 6 * cliTimeout("OMARCHY_ACCENT_MATUGEN_TIMEOUT", 20, 1, 300)
+    + cliTimeout("OMARCHY_ACCENT_THEME_TIMEOUT", 180, 1, 600) + 30
+
   component T: Text {
     textFormat: Text.PlainText
     color: root.fg
@@ -55,9 +76,39 @@ Panel {
   }
 
   function refresh() {
-    if (sourcesProc.running) return
+    // Вотчеры state могут сработать, пока идёт чтение: помечаем повтор,
+    // иначе изменение (новые цвета, ошибка, выбор) останется непрочитанным.
+    if (sourcesProc.running) { root.sourcesDirty = true; return }
     root.loading = !root.colors.length
+    sourcesProc.parseOk = false
+    sourcesProc.started = false
+    sourcesProc.finalized = false
     sourcesProc.running = true
+    sourcesWatchdog.restart()
+  }
+
+  // Quickshell не шлёт сигналов при неудачном запуске Process: running
+  // сбрасывается само, но exited/streamFinished не приходят. Без watchdog'а
+  // панель осталась бы в «Reading wallpaper…» навсегда.
+  function finishSources(code) {
+    if (sourcesProc.finalized) return
+    sourcesProc.finalized = true
+    sourcesWatchdog.stop()
+    root.loading = false
+    if (code !== 0 && root.sourceError === "") root.sourceError = strings.t("error.colors")
+    if (root.sourcesDirty) {
+      root.sourcesDirty = false
+      sourcesAgainTimer.restart()
+    }
+  }
+
+  // Повторное чтение после изменения state «на горячую». Небольшая задержка
+  // отделяет его от завершения текущего Process и от срабатывания statusTimer.
+  Timer {
+    id: sourcesAgainTimer
+    interval: 50
+    repeat: false
+    onTriggered: root.refresh()
   }
 
   // Последняя ошибка и настройки меняются не только при открытии панели:
@@ -98,10 +149,25 @@ Panel {
     onFileChanged: root.watchStatus()
   }
   function run(proc, args) {
+    root.applyCount++
+    root.activeProc = proc
     root.applying = true; root.applyError = ""
+    // Финализация ждёт оба события: stderr может прийти после onExited.
+    proc.started = false
+    proc.exited = false; proc.stderrDone = false; proc.exitCode = 0; proc.finalized = false
     proc.command = [root.bin].concat(args); proc.running = true
+    applyStartWatchdog.restart()
+    applyDoneWatchdog.interval = root.cliBudget * 1000
+    applyDoneWatchdog.restart()
   }
   function finish(code, msg, refreshColors) {
+    // Другая apply-операция может ещё идти: не гасим индикатор и не перетираем
+    // её состояние/ошибку, пока завершатся все команды.
+    root.applyCount = Math.max(0, root.applyCount - 1)
+    if (root.applyCount > 0) return
+    root.activeProc = null
+    applyStartWatchdog.stop()
+    applyDoneWatchdog.stop()
     root.applying = false
     if (code === 0) root.applyError = ""
     else if (root.applyError === "") root.applyError = msg
@@ -110,18 +176,27 @@ Panel {
     // pick/mode обязан перечитать sources и убрать её.
     if (code !== 0 || refreshColors !== false || root.sourceError !== "" || root.stateError !== "") root.refresh()
   }
+  // running сбрасывается уже в onExited, а финализация ещё ждёт stderr.
+  // Блокируем по applyCount, иначе второе действие перетёрло бы ошибку первого.
+  function busy() { return root.applyCount > 0 || pickProc.running || setModeProc.running }
   function pick(i) {
-    if (pickProc.running) return
+    if (root.busy()) return
     if (root.locked && i >= 0) return
     root.active = i < 0 ? -1 : i
     run(pickProc, i < 0 ? ["reset"] : ["pick", String(i)])
   }
-  function setMode(m) { if (!setModeProc.running && !root.locked && root.mode !== m) run(setModeProc, ["mode", m]) }
+  function setMode(m) {
+    if (root.busy() || root.locked || root.mode === m) return
+    run(setModeProc, ["mode", m])
+  }
 
   onOpenedChanged: if (opened) refresh()
 
   Process {
     id: sourcesProc
+    property bool parseOk: false
+    property bool started: false
+    property bool finalized: false
     command: [root.bin, "sources"]
     stdout: StdioCollector {
       waitForEnd: true
@@ -129,37 +204,158 @@ Panel {
         root.loading = false
         try {
           let r = JSON.parse(String(text || "").trim())
-          root.colors = r.colors; root.theme = r.theme; root.mode = r.mode || "auto"
-          root.locked = r.locked; root.active = r.active
+          // Вывод CLI — внешние данные: не даём невалидному JSON сломать
+          // биндинги rows/Repeater и не показываем мусор как цвет/режим.
+          if (!Array.isArray(r.colors) || !r.colors.every(function(c) {
+            return typeof c === "string" && /^#[0-9a-fA-F]{6}$/.test(c)
+          })) throw new Error("invalid colors")
+          root.colors = r.colors
+          root.theme = String(r.theme || "")
+          root.mode = ["auto", "dark", "light"].indexOf(r.mode) >= 0 ? r.mode : "auto"
+          root.locked = r.locked === true
+          // CLI — внешние данные: индекс обязан быть целым и в диапазоне,
+          // иначе ни один кружок не подсветится и activeRow станет дробным.
+          var a = Math.floor(Number(r.active))
+          root.active = isFinite(a) && a >= -1 && a < root.colors.length ? a : 0
           root.sourceError = ""
+          sourcesProc.parseOk = true
           root.stateError = String(r.last_error || "")
-        } catch (e) { root.sourceError = strings.t("error.colors") }
+          // Успешный фоновый sync стирает last-error — вместе с ним должна
+          // исчезнуть и старая ошибка pick/mode, которую он уже исправил.
+          if (root.stateError !== "") root.prevStateError = root.stateError
+          else if (root.prevStateError !== "") {
+            if (root.applyError !== "") root.applyError = ""
+            root.prevStateError = ""
+          }
+        } catch (e) {
+          root.colors = []
+          root.sourceError = strings.t("error.colors")
+        }
       }
     }
     stderr: StdioCollector {
       waitForEnd: true
-      onStreamFinished: { var s = String(text || "").trim(); if (s) root.sourceError = s }
+      // После успешного разбора output предупреждения в stderr не должны
+      // превращаться в ошибку в панели.
+      onStreamFinished: {
+        var s = String(text || "").trim()
+        if (s && !sourcesProc.parseOk) root.sourceError = s
+      }
     }
-    onExited: function(code) {
-      root.loading = false
-      if (code !== 0 && root.sourceError === "") root.sourceError = strings.t("error.colors")
+    onStarted: function() {
+      sourcesProc.started = true
+      sourcesWatchdog.stop()
+    }
+    onExited: function(code) { root.finishSources(code) }
+  }
+  Timer {
+    id: sourcesWatchdog
+    interval: 3000
+    repeat: false
+    onTriggered: {
+      if (sourcesProc.started || sourcesProc.finalized) return
+      sourcesProc.running = false
+      root.finishSources(1)
     }
   }
   Process {
     id: pickProc
+    property bool started: false
+    property bool exited: false
+    property bool stderrDone: false
+    property bool finalized: false
+    property int exitCode: 0
+    function finalize() {
+      if (pickProc.finalized || !pickProc.exited || !pickProc.stderrDone) return
+      pickProc.finalized = true
+      root.finish(pickProc.exitCode, strings.t("error.apply"), false)
+    }
     stderr: StdioCollector {
       waitForEnd: true
-      onStreamFinished: { var s = String(text || "").trim(); if (s) root.applyError = s }
+      onStreamFinished: {
+        var s = String(text || "").trim()
+        if (s) root.applyError = s
+        pickProc.stderrDone = true
+        pickProc.finalize()
+      }
     }
-    onExited: function(code) { root.finish(code, strings.t("error.apply"), false) }
+    onExited: function(code) {
+      pickProc.exitCode = code
+      pickProc.exited = true
+      pickProc.finalize()
+    }
+    onStarted: function() {
+      pickProc.started = true
+      applyStartWatchdog.stop()
+    }
   }
   Process {
     id: setModeProc
+    property bool started: false
+    property bool exited: false
+    property bool stderrDone: false
+    property bool finalized: false
+    property int exitCode: 0
+    function finalize() {
+      if (setModeProc.finalized || !setModeProc.exited || !setModeProc.stderrDone) return
+      setModeProc.finalized = true
+      root.finish(setModeProc.exitCode, strings.t("error.mode"))
+    }
     stderr: StdioCollector {
       waitForEnd: true
-      onStreamFinished: { var s = String(text || "").trim(); if (s) root.applyError = s }
+      onStreamFinished: {
+        var s = String(text || "").trim()
+        if (s) root.applyError = s
+        setModeProc.stderrDone = true
+        setModeProc.finalize()
+      }
     }
-    onExited: function(code) { root.finish(code, strings.t("error.mode")) }
+    onExited: function(code) {
+      setModeProc.exitCode = code
+      setModeProc.exited = true
+      setModeProc.finalize()
+    }
+    onStarted: function() {
+      setModeProc.started = true
+      applyStartWatchdog.stop()
+    }
+  }
+
+  // Quickshell не выставляет QML-сигнал об ошибке запуска. Если бинарник
+  // отсутствует, не приходят ни exited, ни streamFinished — панель висла бы
+  // в «Applying…». Короткий watchdog по отсутствию started закрывает этот случай.
+  Timer {
+    id: applyStartWatchdog
+    interval: 3000
+    repeat: false
+    onTriggered: {
+      var p = root.activeProc
+      if (p === null || p.started || p.finalized) return
+      // running обязательно сбросить: busy() считает его, иначе панель
+      // осталась бы заблокированной после неудачного запуска.
+      p.running = false
+      p.exitCode = 1
+      p.exited = true
+      p.stderrDone = true
+      p.finalize()
+    }
+  }
+
+  // Процесс может запуститься и зависнуть (зависший matugen/lock): start-
+  // watchdog его уже не видит. Длинный watchdog завершения снимает блокировку
+  // панели по истечении того же бюджета, что и у сервиса.
+  Timer {
+    id: applyDoneWatchdog
+    interval: 330000
+    repeat: false
+    onTriggered: {
+      var p = root.activeProc
+      if (p === null || p.started === false || p.finalized) return
+      p.exitCode = 1
+      p.exited = true
+      p.stderrDone = true
+      p.finalize()
+    }
   }
 
   implicitWidth: button.implicitWidth; implicitHeight: button.implicitHeight

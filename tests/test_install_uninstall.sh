@@ -80,6 +80,25 @@ printf '%s\n' "$ORIGINAL_SHELL_JSON" >"$HOME_DIR/.config/omarchy/shell.json"
 mkdir -p "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
 "$BIN/install" >/dev/null 2>&1 || { echo "reinstall after disable failed"; exit 1; }
 
+# Disable, но IPC уже недоступен (например, тяжёлый shell): решение принимаем
+# по shell.json, а не по 5-секундному ответу. Каталог ещё на месте.
+printf '{"bar":{"layout":{"right":[]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
+out=$(OMARCHY_SHELL_DOWN=1 "$STATE/uninstall.sh" --on-unload 2>&1)
+check 'disable без ответа shell возвращает тему' \
+  grep -q 'original theme palette' "$THEMES/wallpaper-glass/colors.toml"
+check 'disable без ответа shell удаляет state' test ! -d "$STATE"
+printf '%s\n' "$ORIGINAL_SHELL_JSON" >"$HOME_DIR/.config/omarchy/shell.json"
+mkdir -p "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
+"$BIN/install" >/dev/null 2>&1 || { echo "reinstall after silent disable failed"; exit 1; }
+
+# Виджет убран из бара, но запись в plugins[] осталась: сервис всё ещё
+# загружен, поэтому при выгрузке тему откатывать нельзя.
+printf '{"bar":{"layout":{"right":[]}},"plugins":[{"id":"io.github.kichcloud.omarchy-accent"}]}\n' >"$HOME_DIR/.config/omarchy/shell.json"
+"$STATE/uninstall.sh" --on-unload
+check 'unload с plugins[] сохраняет тему' grep -q '^accent' "$THEMES/wallpaper-glass/colors.toml"
+check 'unload с plugins[] сохраняет state' test -d "$STATE"
+printf '%s\n' "$ORIGINAL_SHELL_JSON" >"$HOME_DIR/.config/omarchy/shell.json"
+
 # Потерянный бэкап не должен приводить к удалению сгенерированного файла:
 # иначе uninstall молча уничтожит и оверлей, и единственную копию.
 cp "$STATE/managed.json" "$TMP/managed.json"
@@ -295,7 +314,7 @@ printf '{}\n' >"$STATE/managed.json"
 STOCK2=$TMP/share/omarchy/themes/wallpaper-glass
 mkdir -p "$STOCK2"
 printf 'stock palette\naccent = "#7fbbb3"\n' >"$STOCK2/colors.toml"
-userpal=$TMP/user-palette.toml
+userpal=$STATE/backups/user-palette.toml
 printf 'user palette\naccent = "#123456"\n' >"$userpal"
 cp "$userpal" "$THEMES/wallpaper-glass/colors.toml"
 jq --arg b "$userpal" \
@@ -307,5 +326,26 @@ rm -rf "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
 OMARCHY_PATH="$TMP/share/omarchy" "$STATE/uninstall.sh" --on-unload >/dev/null 2>&1
 check 'uninstall сохраняет пользовательскую палитру с другим accent' \
   grep -q 'user palette' "$THEMES/wallpaper-glass/colors.toml"
+
+# --- backup_kind=stock, но стоковый файл исчез: откат к реальному бэкапу ---
+mkdir -p "$HOME_DIR/.config/omarchy/plugins/io.github.kichcloud.omarchy-accent"
+"$BIN/install" >/dev/null 2>&1 || { echo "reinstall for stock-missing test failed"; exit 1; }
+cp "$THEMES/wallpaper-glass/colors.toml" "$STATE/backups/fallback.toml"
+# uninstall удаляет state вместе с бэкапом: держим копию для сравнения вне state.
+cp "$STATE/backups/fallback.toml" "$TMP/fallback.toml"
+rm -rf "$TMP/share/omarchy/themes/wallpaper-glass"
+jq --arg b "$STATE/backups/fallback.toml" \
+  '."wallpaper-glass" = {backup:$b, hash:"", image:"", backup_kind:"stock"}' \
+  "$STATE/managed.json" >"$TMP/managed.stock.json"
+mv "$TMP/managed.stock.json" "$STATE/managed.json"
+printf '{"bar":{"layout":{"right":[]}}}\n' >"$HOME_DIR/.config/omarchy/shell.json"
+set +e
+out=$("$STATE/uninstall.sh" 2>&1)
+rc=$?
+set -e
+check 'uninstall при отсутствии стока откатывается к бэкапу' test "$rc" -eq 0
+check 'причина отката видна' grep -q 'stock colors.toml is missing' <<<"$out"
+check 'colors.toml восстановлен из бэкапа' cmp -s "$THEMES/wallpaper-glass/colors.toml" "$TMP/fallback.toml"
+check 'state удалён после отката' test ! -d "$STATE"
 
 report

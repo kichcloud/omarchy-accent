@@ -57,11 +57,17 @@ ensure_state_file() {
   [[ -f $path && ! -L $path ]]
 }
 
-state_append() {
-  local path=$1 line=$2 tmp
+state_write() {
+  local path=$1 tmp
   state_reject_symlink "$path" || return 1
+  # mv заменяет путь, но если цель — каталог, он положит temp ВНУТРЬ и
+  # chmod 600 применится к каталогу. Отвергаем любую необычную цель.
+  [[ ! -e $path || -f $path ]] || {
+    echo "common: refusing non-regular state file: $path" >&2
+    return 1
+  }
   tmp=$(mktemp "${path}.XXXXXX") || return 1
-  if ! { [[ -f $path ]] && cat -- "$path"; printf '%s\n' "$line"; } >"$tmp"; then
+  if ! cat >"$tmp"; then
     rm -f -- "$tmp"
     return 1
   fi
@@ -74,13 +80,18 @@ state_append() {
 
 # Ведущий '-' запрещён: иначе `omarchy theme set "$theme"` примет имя за опцию.
 valid_theme_name() {
-  [[ -n $1 && $1 =~ ^[A-Za-z0-9._][A-Za-z0-9._-]*$ && $1 != . && $1 != .. ]]
+  # Первый символ — не точка: omarchy-theme-set отвергает имена вида `.*`,
+  # поэтому оверлей для такого имени всё равно нельзя применить.
+  [[ -n $1 && $1 =~ ^[A-Za-z0-9_][A-Za-z0-9._-]*$ && $1 != . && $1 != .. ]]
 }
 
 # Тот же guard, что и в common.sh: абсолютный путь без `..` и симлинков.
 safe_root() {
   local p=$1
-  [[ $p == /* && $p != *".."* ]] || return 1
+  [[ $p == /* ]] || return 1
+  # `..` отвергается только как компонент пути. Подстрочная проверка
+  # отклоняла бы легальные каталоги вроде /srv/my..data/omarchy.
+  [[ /$p/ == */../* ]] && return 1
   while [[ $p == /* && $p != / ]]; do
     [[ ! -L $p ]] || return 1
     p=${p%/*}
@@ -88,9 +99,25 @@ safe_root() {
   return 0
 }
 
+# Копия safe_backup_file из common.sh: uninstall самодостаточен.
+safe_backup_file() {
+  local p=$1 base=${STATE_DIR:-${STATE:-}}
+  [[ $p == /* ]] || return 1
+  [[ /$p/ == */../* ]] && return 1
+  # Путь из managed.json — внешние данные. Читать разрешаем только обычные
+  # файлы внутри state/backups: иначе подменённая запись открыла бы чтение
+  # произвольного файла пользователя и скопировала бы его в colors.toml.
+  [[ -n $base ]] || return 1
+  [[ $p == "$base/backups/"* ]] || return 1
+  [[ ! -L ${p%/*} ]] || return 1
+  [[ -f $p && ! -L $p ]]
+}
+
 clamp_timeout() {
   local v=$1 lo=$2 hi=$3 fallback=$4
-  [[ $v =~ ^[0-9]+$ ]] && (( 10#$v >= lo && 10#$v <= hi )) || v=$fallback
+  # Ограничиваем и длину: 20+ цифр переполняют bash-арифметику и могут
+  # неожиданно пройти проверку диапазона.
+  [[ $v =~ ^[0-9]{1,6}$ ]] && (( 10#$v >= lo && 10#$v <= hi )) || v=$fallback
   printf '%s\n' "$v"
 }
 theme_timeout=$(clamp_timeout "${OMARCHY_ACCENT_THEME_TIMEOUT:-180}" 1 600 180)
@@ -138,9 +165,25 @@ if [[ $mode == --on-unload ]]; then
   exec >/dev/null 2>&1
 fi
 
+# Та же политика, что и log_error в common.sh: не дублировать сообщения и
+# не давать файлу расти бесконечно (его читает панель через sources).
 record_error() {
   [[ -d $STATE ]] || return 0
-  state_append "$STATE/last-error" "$(date -Is) $*" || true
+  local path=$STATE/last-error line
+  [[ -L $path ]] && return 0
+  local -a keep=()
+  if [[ -f $path ]]; then
+    while IFS= read -r line; do
+      [[ ${line#* } == "$*" ]] && return 0
+      keep+=("$line")
+    done <"$path"
+  fi
+  ((${#keep[@]} >= 49)) && keep=("${keep[@]: -48}")
+  {
+    if ((${#keep[@]} > 0)); then printf '%s\n' "${keep[@]}"; fi
+    date -Is | tr -d '\n'
+    printf ' %s\n' "$*"
+  } | state_write "$path" || true
 }
 
 # managed.json хранит абсолютные пути. Если state перенесли при смене id
@@ -149,15 +192,17 @@ record_error() {
 resolve_backup() {
   local path=$1 candidate
   [[ -n $path ]] || return 0
-  [[ -f $path ]] && { printf '%s\n' "$path"; return 0; }
-  candidate=$STATE/backups/${path##*/}
-  [[ -f $candidate ]] && { printf '%s\n' "$candidate"; return 0; }
+  # Легитимные бэкапы всегда лежат в state/backups. При переносе state
+  # managed.json ещё ссылается на старый путь — ищем копию по имени здесь.
+  candidate=${STATE_DIR:-${STATE:-}}/backups/${path##*/}
+  [[ -f $candidate && ! -L $candidate ]] && { printf '%s\n' "$candidate"; return 0; }
   printf '%s\n' "$path"
 }
 
 stock_theme_dir() {
   local p=${OMARCHY_PATH:-/usr/share/omarchy}
   safe_root "$p" || p=/usr/share/omarchy
+  [[ -d $p ]] || p=/usr/share/omarchy
   printf '%s\n' "$p/themes/$1"
 }
 
@@ -173,13 +218,14 @@ plugin_palette_backup() {
 }
 
 # Копия в state исполняется сервисом; каталог state доступен для записи.
-# Сверяем скрипт с хэшом, записанным при установке. Отсутствующий хэш означает
-# старую установку — пропускаем проверку для совместимости.
+# Сверяем скрипт с хэшом, записанным при установке. install теперь гарантирует
+# хэш, поэтому отсутствующий/пустой файл — это повреждение установки, а не
+# «старая версия»: тихо пропускать проверку больше нельзя.
 verify_self() {
   local hash_file=$STATE/uninstall.sha256 expected actual
-  [[ -f $hash_file && ! -L $hash_file ]] || return 0
+  [[ -f $hash_file && ! -L $hash_file ]] || return 1
   expected=$(cat "$hash_file" 2>/dev/null)
-  [[ -n $expected ]] || return 0
+  [[ -n $expected ]] || return 1
   actual=$(sha256sum "$0" 2>/dev/null)
   actual=${actual%% *}
   [[ $actual == "$expected" ]]
@@ -205,21 +251,46 @@ fi
 # перекрашенную тему. Теперь спрашиваем сам shell: он отвечает — значит сессия
 # жива; если при этом плагин больше не значится enabled, это disable/remove,
 # и палитру надо вернуть. Если shell не отвечает — это выход из сессии, тему
-# трогать нельзя. `listPlugins.enabled` для bar-widget означает «есть в баре»,
-# и это ровно то, что нам нужно: выгруженный виджет уже не управляет темой.
+# трогать нельзя. `listPlugins.enabled` для bar-widget означает «есть в баре»;
+# сервис может оставаться включённым отдельно через config.plugins[], поэтому
+# дополнительно проверяем и его, чтобы не снимать палитру у живого плагина.
 plugin_disabled() {
-  local src=$HOME/.config/omarchy/plugins/$PLUGIN_ID i out enabled
+  local src=$HOME/.config/omarchy/plugins/$PLUGIN_ID i out enabled cfg still
 
   # Быстрый путь: `remove` уже успел удалить или переименовать каталог.
   [[ ! -e $src && ! -L $src ]] && return 0
 
   if command -v omarchy-shell >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
-    out=$(timeout 5 omarchy-shell shell listPlugins 2>/dev/null || true)
+    out=$(timeout --kill-after=5s 5 omarchy-shell shell listPlugins 2>/dev/null || true)
     if [[ -n $out ]]; then
       enabled=$(printf '%s\n' "$out" | jq -r --arg id "$PLUGIN_ID" \
         '[.[] | select(.id == $id) | .enabled] | any' 2>/dev/null || true)
-      [[ $enabled == false ]] && return 0
+      if [[ $enabled == false ]]; then
+        # У плагина kinds=[service, bar-widget] `enabled` из listPlugins —
+        # это наличие в баре. Сервис может оставаться включённым через
+        # config.plugins[]; в таком случае тему и state трогать нельзя.
+        cfg=$HOME/.config/omarchy/shell.json
+        if [[ -f $cfg ]]; then
+          still=$(jq -r --arg id "$PLUGIN_ID" \
+            '[.plugins[]? | select(.id == $id)] | length > 0' "$cfg" 2>/dev/null || true)
+          [[ $still == true ]] && return 1
+        fi
+        return 0
+      fi
     fi
+  fi
+
+  # Shell не ответил (или ответ пуст): решаем по самому shell.json. При
+  # disable/remove id исчезает и из bar.layout, и из plugins[]; при выходе
+  # из сессии запись остаётся, и палитру трогать нельзя. Это убирает
+  # зависимость от успешного IPC за 5 с на чётком disable.
+  cfg=$HOME/.config/omarchy/shell.json
+  if command -v jq >/dev/null 2>&1 && [[ -f $cfg ]]; then
+    still=$(jq -r --arg id "$PLUGIN_ID" '
+      (any(.bar.layout[][]?; (if type == "string" then . else (.id // "") end) == $id))
+      or (any(.plugins[]?; .id == $id))
+    ' "$cfg" 2>/dev/null || true)
+    [[ $still == false ]] && return 0
   fi
 
   # Shell молчит (выход из сессии) или ещё не успел применить disable:
@@ -233,6 +304,28 @@ plugin_disabled() {
 
 if (( on_unload )) && ! plugin_disabled; then
   exit 0
+fi
+
+# Маркер принадлежности проверяем до любых изменений темы/файлов: чужой state
+# (или state без маркера) не должен даже перекрашивать активную тему. Раньше
+# проверка стояла после restore_theme, и при чужом маркере палитра уже менялась.
+if [[ -d $STATE && ! -s $STATE/install-version ]]; then
+  echo "uninstall: state marker is missing; refusing to delete $STATE" >&2
+  record_error "uninstall: state marker missing; state kept"
+  exit 1
+fi
+# Непустой install-version мог остаться и от другого плагина. Перед rm -rf
+# требуем отдельный обычный файл с точным id этого плагина: симлинк или
+# подменённое содержимое не проходят проверку.
+plugin_marker_is_ours() {
+  local marker=$STATE/$PLUGIN_ID_MARKER
+  [[ -f $marker && ! -L $marker ]] || return 1
+  [[ $(cat "$marker" 2>/dev/null) == "$PLUGIN_ID" ]] || return 1
+}
+if ! plugin_marker_is_ours; then
+  echo "uninstall: state does not belong to this plugin; refusing to delete $STATE" >&2
+  record_error "uninstall: plugin-id marker missing or wrong; state kept"
+  exit 1
 fi
 
 if command -v flock >/dev/null 2>&1; then
@@ -280,10 +373,25 @@ restore_theme() {
     use_stock=1
   fi
 
-  # Бэкап проверяем до изменений: partial restore хуже, чем отказ.
-  # При возврате к стоковой теме её файл уже проверен наличием.
-  if (( ! use_stock )) && [[ -n $backup && ! -f $backup ]]; then
-    echo "uninstall: backup for '$theme' is missing: $backup" >&2
+  # Если стоковый файл отсутствует (тема обновлена/удалена, либо OMARCHY_PATH
+  # указывает elsewhere), не оставляем пользователя с застрявшим плагином:
+  # бэкап для backup_kind=stock как раз содержит исходную палитру. Откатываемся
+  # к нему, но только если он действительно есть — partial restore хуже отказа.
+  if (( use_stock )) && [[ ! -f $stock/colors.toml ]]; then
+    echo "uninstall: stock colors.toml is missing, using backup: $stock/colors.toml" >&2
+    use_stock=0
+  fi
+  if (( ! use_stock )) && [[ -n $backup ]]; then
+    if ! safe_backup_file "$backup"; then
+      echo "uninstall: unsafe backup for '$theme': $backup" >&2
+      return 1
+    fi
+  fi
+  # Пустой бэкап при живом оверлее — не основание удалять палитру: без
+  # исходного файла это молча вернёт тему на сток и потеряет пользовательский
+  # выбор. Записи без оверлея (устаревшие) остаются безобидными.
+  if (( ! use_stock )) && [[ -z $backup && -f $target ]]; then
+    echo "uninstall: no backup to restore for '$theme'; keeping $target" >&2
     return 1
   fi
 
@@ -299,9 +407,9 @@ restore_theme() {
       rm -f "$tmp"
       return 1
     fi
-  elif [[ -f $target ]]; then
-    rm -f "$target" || return 1
   fi
+  # source пуст только при отсутствии бэкапа — такой случай выше уже
+  # отклонён, поэтому удалять оверлей здесь не нужно.
 
   rmdir --ignore-fail-on-non-empty "$THEMES/$theme" 2>/dev/null || true
   return 0
@@ -361,7 +469,7 @@ if (( changed )); then
   if [[ -n $theme ]] && valid_theme_name "$theme"; then
     # Отказ применять восстановленную тему фатален: иначе active theme останется
     # перекрашенной, а единственные бэкапы будут удалены вместе с state.
-    if ! OMARCHY_THEME_SKIP_BACKGROUND=1 timeout "$theme_timeout" \
+    if ! OMARCHY_THEME_SKIP_BACKGROUND=1 timeout --kill-after=5s "$theme_timeout" \
         omarchy theme set "$theme" >/dev/null 2>&1; then
       echo "uninstall: could not re-apply the active theme; state kept in $STATE" >&2
       record_error "uninstall: could not re-apply the active theme"
@@ -375,29 +483,6 @@ fi
 if (( failed )); then
   echo "uninstall: some theme files were not restored; state kept in $STATE" >&2
   record_error "uninstall: some theme files were not restored"
-  exit 1
-fi
-
-# Маркер принадлежности: state без install-version не создавался этим плагином
-# (или уже очищен), поэтому рекурсивное удаление запрещено.
-if [[ -d $STATE && ! -s $STATE/install-version ]]; then
-  echo "uninstall: state marker is missing; refusing to delete $STATE" >&2
-  record_error "uninstall: state marker missing; state kept"
-  exit 1
-fi
-
-# Непустой install-version мог остаться и от другого плагина. Перед rm -rf
-# требуем отдельный обычный файл с точным id этого плагина: симлинк или
-# подменённое содержимое не проходят проверку.
-plugin_marker_is_ours() {
-  local marker=$STATE/$PLUGIN_ID_MARKER
-  [[ -f $marker && ! -L $marker ]] || return 1
-  [[ $(cat "$marker" 2>/dev/null) == "$PLUGIN_ID" ]] || return 1
-}
-
-if ! plugin_marker_is_ours; then
-  echo "uninstall: state does not belong to this plugin; refusing to delete $STATE" >&2
-  record_error "uninstall: plugin-id marker missing or wrong; state kept"
   exit 1
 fi
 

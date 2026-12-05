@@ -37,10 +37,10 @@ fi
 
 # Если gsettings всё ещё помнит удалённую тему, вернуть прежнюю или default.
 if command -v gsettings >/dev/null 2>&1; then
-  cur=$(timeout 5 gsettings get org.gnome.desktop.interface cursor-theme 2>/dev/null || true)
+  cur=$(timeout --kill-after=5s 5 gsettings get org.gnome.desktop.interface cursor-theme 2>/dev/null || true)
   cur=${cur//\'/}
   if [[ $cur == Omarchy-Accent* ]]; then
-    timeout 5 gsettings set org.gnome.desktop.interface cursor-theme "${prev:-default}" \
+    timeout --kill-after=5s 5 gsettings set org.gnome.desktop.interface cursor-theme "${prev:-default}" \
       >/dev/null 2>&1 || true
   fi
 fi
